@@ -15,7 +15,7 @@ fn repo_answer(issues: u64) -> patch.Answer {
 }
 
 fn dir_answer(name: str) -> patch.Answer {
-    .Dir { entries: [patch.TreeEntry { name: name.clone(), path: name.clone(), kind: .File, size: 1 }] }
+    .Dir { entries: [patch.TreeEntry { name: name.clone(), path: name.clone(), kind: .File, size: 1 }], newest: .None, all: 0 }
 }
 
 fn keys(qs: Vec<patch.Query>) -> Vec<str> { [q.key() for q in qs] }
@@ -293,7 +293,7 @@ test "removed folder README is not rendered once refreshed directory omits it" {
     let _ = a.store.take_jobs()
     let with_readme: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "README.md", path: "docs/README.md", kind: .File, size: 10 }]
     let without_readme: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "guide.txt", path: "docs/guide.txt", kind: .File, size: 10 }]
-    a.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "docs" }.key(), result: .Ok(.Dir { entries: with_readme }) })
+    a.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "docs" }.key(), result: .Ok(.Dir { entries: with_readme, newest: .None, all: 0 }) })
     a.laid.insert("page", patch_gui.Laid { w: 200.0, h: 40.0, marks: [], has_images: false })
 
     // With README present in directory entries, folder view draws the README box.
@@ -304,10 +304,111 @@ test "removed folder README is not rendered once refreshed directory omits it" {
     assert v1.decl.find(ui.key("beside").child("main").child("readme")) is .Some(_)
 
     // Once refreshed directory no longer contains README, folder view omits it even if stale laid "page" existed.
-    a.store.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "docs" }.key(), result: .Ok(.Dir { entries: without_readme }) }, 2_000)
+    a.store.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "docs" }.key(), result: .Ok(.Dir { entries: without_readme, newest: .None, all: 0 }) }, 2_000)
     let v2 = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
     v2.begin()
     provide { NoPictures, patch_gui.NoTargets } { patch_gui.folder(a, a.look(), r, "", "docs", mut v2) }
     v2.finish_build()
     assert v2.decl.find(ui.key("beside").child("main").child("readme")) is .None
+}
+
+fn view_says(v: ui.View<patch_gui.Do>, words: str) -> bool {
+    for i in 0..v.decl.len() {
+        let at = v.decl.text_at[i].to_u64()
+        let n = v.decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(v.decl.bytes.slice(at, at + n)) == words { return true }
+    }
+    false
+}
+
+test "files_box renders latest commit banner immediately from Dir without waiting for Latest" {
+    let r = repo()
+    let a = patch_gui.App.new_at(.Code { repo: r.clone(), rev: "", path: "" }, true, NOW, 1_000)
+    let _ = a.store.take_jobs()
+    let head = patch.Commit {
+        sha: "deadbeef1234", title: "Ship Wave 1", body: "", author: patch.Actor { login: "mona", avatar: "" },
+        at: NOW - 60, check: .Passed, parents: [],
+    }
+    let entries: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "a.rs", path: "a.rs", kind: .File, size: 10 }]
+    a.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries, newest: .Some(head), all: 42 }) })
+    // Latest has NOT landed yet, yet files_box immediately renders commit title and commit count.
+    let v = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.files_box(a, a.look(), r.clone(), "", "", mut v) }
+    v.finish_build()
+    assert view_says(v, "Ship Wave 1") && view_says(v, "42 Commits") && !view_says(v, "Loading the latest commit…")
+
+    // When Dir has no commit metadata (e.g. a tree SHA), files_box shows History cleanly without "0 Commits" or loading text.
+    let a2 = patch_gui.App.new_at(.Code { repo: r.clone(), rev: "", path: "" }, true, NOW, 1_000)
+    let _ = a2.store.take_jobs()
+    let sub_entries: Vec<patch.TreeEntry> = [patch.TreeEntry { name: "b.rs", path: "b.rs", kind: .File, size: 10 }]
+    a2.land(patch.Landed { key: patch.Query.Dir { repo: r.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries: sub_entries, newest: .None, all: 0 }) })
+    let v_no_head = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v_no_head.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.files_box(a2, a2.look(), r, "", "", mut v_no_head) }
+    v_no_head.finish_build()
+    assert view_says(v_no_head, "History") && !view_says(v_no_head, "0 Commits") && !view_says(v_no_head, "Loading the latest commit…")
+}
+
+test "Run page polls split Run and RunJobs and renders progressively" {
+    let r = repo()
+    let page = patch.Page.Run { repo: r.clone(), id: 8, job: 0 }
+    let a = patch_gui.App.new_at(page, true, NOW, 1_000)
+    let _ = a.store.take_jobs()
+    let run = patch.Run {
+        id: 8, number: 3, attempt: 1, title: "CI", workflow: "CI", workflow_id: 5, file: ".github/workflows/ci.yml",
+        event: "push", check: .Running, branch: "main", sha: "abc1234", actor: patch.Actor { login: "mona", avatar: "" },
+        created: NOW, started: NOW, updated: NOW, pull: 0,
+    }
+    a.land(patch.Landed { key: patch.Query.Run { repo: r.clone(), id: 8 }.key(), result: .Ok(.Run { run: run.clone() }) })
+    assert a.is_live()
+
+    // Before RunJobs and RunArtifacts land, summary renders with "–" for Artifacts and waiting skeleton for jobs.
+    let v1 = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v1.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.run_page(a, a.look(), r.clone(), 8, 0, mut v1) }
+    v1.finish_build()
+    assert view_says(v1, "CI #3") && view_says(v1, "–")
+    assert v1.decl.find(ui.key("run").child("cols").child("main").child("jobs").child("wait")) is .Some(_)
+
+    // Poll on summary dispatches Run, RunJobs, and RunArtifacts once none are in-flight.
+    a.land(patch.Landed { key: patch.Query.RunJobs { repo: r.clone(), id: 8 }.key(), result: .Ok(.RunJobs { jobs: [patch.Job { id: 9, name: "test", check: .Running, started: NOW, ended: 0, steps: [], runner: "ubuntu" }] }) })
+    a.land(patch.Landed { key: patch.Query.RunArtifacts { repo: r.clone(), id: 8 }.key(), result: .Ok(.RunArtifacts { artifacts: [] }) })
+    a.now_ms = 6_000
+    a.act(.Poll)
+    assert keys(a.store.take_jobs()) == ["run a/b 8", "run-jobs a/b 8", "run-artifacts a/b 8"]
+
+    // Artifact failure is exposed in summary rather than silently looking like zero artifacts.
+    let a_art = patch_gui.App.new_at(.Run { repo: r.clone(), id: 8, job: 0 }, true, NOW, 1_000)
+    let _ = a_art.store.take_jobs()
+    a_art.land(patch.Landed { key: patch.Query.Run { repo: r.clone(), id: 8 }.key(), result: .Ok(.Run { run: run.clone() }) })
+    a_art.land(patch.Landed { key: patch.Query.RunArtifacts { repo: r.clone(), id: 8 }.key(), result: .Err(.Refused { why: "Artifacts unavailable" }) })
+    let v_art = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v_art.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.run_page(a_art, a_art.look(), r.clone(), 8, 0, mut v_art) }
+    v_art.finish_build()
+    assert view_says(v_art, "Artifacts unavailable")
+
+    // On a job log page: a live job suppresses speculative log errors; a finished job with expired log shows the message.
+    let a_job = patch_gui.App.new_at(.Run { repo: r.clone(), id: 8, job: 9 }, true, NOW, 1_000)
+    let _ = a_job.store.take_jobs()
+    a_job.land(patch.Landed { key: patch.Query.Run { repo: r.clone(), id: 8 }.key(), result: .Ok(.Run { run }) })
+    a_job.land(patch.Landed { key: patch.Query.Log { repo: r.clone(), job: 9 }.key(), result: .Err(.NotFound) })
+    a_job.land(patch.Landed { key: patch.Query.RunJobs { repo: r.clone(), id: 8 }.key(), result: .Ok(.RunJobs { jobs: [patch.Job { id: 9, name: "test", check: .Running, started: NOW, ended: 0, steps: [], runner: "ubuntu" }] }) })
+    let v_live = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v_live.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.run_page(a_job, a_job.look(), r.clone(), 8, 9, mut v_live) }
+    v_live.finish_build()
+    assert view_says(v_live, "GitHub has the log once the job ends.") && !view_says(v_live, "GitHub no longer has this log.")
+
+    // Job finishes and its log returns NotFound -> finished job shows "GitHub no longer has this log." without looping.
+    a_job.land(patch.Landed { key: patch.Query.RunJobs { repo: r.clone(), id: 8 }.key(), result: .Ok(.RunJobs { jobs: [patch.Job { id: 9, name: "test", check: .Passed, started: NOW, ended: NOW + 10, steps: [], runner: "ubuntu" }] }) })
+    assert keys(a_job.store.take_jobs()) == ["log a/b 9"]
+    a_job.land(patch.Landed { key: patch.Query.Log { repo: r.clone(), job: 9 }.key(), result: .Err(.NotFound) })
+    assert a_job.store.take_jobs().len() == 0
+    let v_expired = ui.View.new<patch_gui.Do>(512, 1280.0, 1200.0)
+    v_expired.begin()
+    provide { NoPictures, patch_gui.NoTargets } { patch_gui.run_page(a_job, a_job.look(), r, 8, 9, mut v_expired) }
+    v_expired.finish_build()
+    assert view_says(v_expired, "GitHub no longer has this log.")
 }

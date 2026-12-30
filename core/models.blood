@@ -241,7 +241,7 @@ pub struct Thread {
     pub more: str
 }
 
-pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool }
+pub struct Linked { pub number: u64, pub title: str, pub state: TicketState, pub is_pull: bool, pub repo: str = "" }
 
 /// What only a pull request has.
 pub struct Pull {
@@ -326,8 +326,6 @@ pub struct Job {
 pub struct Step { pub number: u64, pub name: str, pub check: Check, pub started: i64, pub ended: i64 }
 
 pub struct Artifact { pub name: str, pub size: u64, pub expired: bool }
-
-pub struct RunDetail { pub run: Run, pub jobs: Vec<Job>, pub artifacts: Vec<Artifact> }
 
 pub struct Annotation { pub is_error: bool, pub is_warning: bool, pub title: str, pub text: str, pub path: str, pub line: u64, pub job: str }
 

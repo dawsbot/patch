@@ -255,10 +255,8 @@ pub fn Page.typed(words: str) -> Option<Page> {
     .Some(.Code { repo, rev: "", path: "" })
 }
 
-/// What the page needs from GitHub, given what the store already holds: some questions can only
-/// be asked once another is answered.
-pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
-    let out: Vec<Query> = [.Me]
+/// The Wave-1 questions a page can ask immediately, shared by `Page.wants` and `Page.prefetch_wants`.
+priv fn push_wave1_wants(p: Page, s: Store, mut out: Vec<Query>) {
     if p.repo() is .Some(repo) { out.push(.Repo { repo }) }
     match p {
         .Home { search } => out.push(if search.is_empty() { Query.MyRepos } else { .FindRepos { text: search.clone() } })
@@ -267,13 +265,8 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
             if path.is_empty() {
                 out.push(.Readme { repo: repo.clone(), rev: rev.clone(), path: "" })
                 out.push(.Contributors { repo: repo.clone() })
-            }
-            if s.dir(repo, rev, path) is .Some(entries) {
-                if !path.is_empty() {
-                    out.push(.Paths { repo: repo.clone(), rev: rev.clone() })
-                    if readme_of(entries) is .Some(_) { out.push(.Readme { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) }
-                }
-                for part in 0..latest_parts(entries.len()) { out.push(latest_query(repo, rev, path, entries, part)) }
+            } else {
+                out.push(.Paths { repo: repo.clone(), rev: rev.clone() })
             }
         }
         .File { repo, rev, path } => {
@@ -289,6 +282,59 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
         .NewIssue { repo } => out.push(.IssueMeta { repo: repo.clone() })
         .Thread { repo, number, tab } => {
             out.push(.Thread { repo: repo.clone(), number })
+            match tab {
+                .Talk => {
+                    if s.known_pull(repo, number) is .Some(state) {
+                        out.push(.ReviewThreads { repo: repo.clone(), number })
+                        if state == .Open || state == .Draft { out.push(.PullChecks { repo: repo.clone(), number }) }
+                    }
+                }
+                .Commits => out.push(.PullCommits { repo: repo.clone(), number })
+                .Checks => out.push(.PullChecks { repo: repo.clone(), number })
+                .Files => {
+                    out.push(.PullFiles { repo: repo.clone(), number, page: 1 })
+                    out.push(.ReviewThreads { repo: repo.clone(), number })
+                }
+            }
+        }
+        .Actions { repo, workflow, page } => {
+            out.push(.Workflows { repo: repo.clone() })
+            out.push(.Runs { repo: repo.clone(), workflow, page })
+        }
+        .Run { repo, id, job } => {
+            out.push(.Run { repo: repo.clone(), id })
+            out.push(.RunJobs { repo: repo.clone(), id })
+            if job == 0 {
+                out.push(.RunArtifacts { repo: repo.clone(), id })
+            } else {
+                let skip_log = if s.run_jobs(repo, id) is .Some(jobs) {
+                    let skip = false
+                    for j in jobs {
+                        if j.id == job && (j.check.is_live() || j.check == .Skipped) { skip = true }
+                    }
+                    skip
+                } else { false }
+                if !skip_log { out.push(.Log { repo: repo.clone(), job }) }
+            }
+        }
+    }
+}
+
+/// What the page needs from GitHub, given what the store already holds: some questions can only
+/// be asked once another is answered.
+pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
+    let out: Vec<Query> = [.Me]
+    push_wave1_wants(p, s, mut out)
+    match p {
+        .Code { repo, rev, path } => {
+            if s.dir(repo, rev, path) is .Some(entries) {
+                if !path.is_empty() && readme_of(entries) is .Some(_) {
+                    out.push(.Readme { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
+                }
+                for part in 0..latest_parts(entries.len()) { out.push(latest_query(repo, rev, path, entries, part)) }
+            }
+        }
+        .Thread { repo, number, tab } => {
             let .Some(t) = s.thread(repo, number) else { return out }
             let after = t.more.clone()
             let seen: Set<str> = Set.new()
@@ -298,69 +344,32 @@ pub fn Page.wants(p: Page, s: Store) -> Vec<Query> {
                 out.push(q)
                 after = next
             }
-            let .Some(pull) = t.pull else { return out }
-            out.push(.ReviewThreads { repo: repo.clone(), number })
-            match tab {
-                .Talk => if t.state == .Open || t.state == .Draft { out.push(.PullChecks { repo: repo.clone(), number }) }
-                .Commits => out.push(.PullCommits { repo: repo.clone(), number })
-                .Checks => out.push(.PullChecks { repo: repo.clone(), number })
-                .Files => { for page in 1..=file_pages(pull) { out.push(.PullFiles { repo: repo.clone(), number, page }) } }
+            if tab == .Files && t.pull is .Some(pull) {
+                let pages = file_pages(pull)
+                if pages >= 2 {
+                    for page in 2..=pages { out.push(.PullFiles { repo: repo.clone(), number, page }) }
+                }
             }
-        }
-        .Actions { repo, workflow, page } => {
-            out.push(.Workflows { repo: repo.clone() })
-            out.push(.Runs { repo: repo.clone(), workflow, page })
         }
         .Run { repo, id, job } => {
-            out.push(.Run { repo: repo.clone(), id })
-            let .Some(d) = s.run(repo, id) else { return out }
-            for j in d.jobs {
-                if job == 0 && j.check != .Skipped && !j.check.is_live() && (d.jobs.len() <= 12 || j.check == .Failed) {
-                    out.push(.Annotations { repo: repo.clone(), job: j.id, name: j.name.clone() })
+            if job == 0 && s.run_jobs(repo, id) is .Some(jobs) {
+                for j in jobs {
+                    if j.check != .Skipped && !j.check.is_live() && (jobs.len() <= 12 || j.check == .Failed) {
+                        out.push(.Annotations { repo: repo.clone(), job: j.id, name: j.name.clone() })
+                    }
                 }
-                // GitHub only has a job's log once the job has ended.
-                if job == j.id && !j.check.is_live() && j.check != .Skipped { out.push(.Log { repo: repo.clone(), job }) }
             }
         }
+        _ => {}
     }
     out
 }
 
-/// What to ask ahead of time so that the page shows something at once: its main questions, and none
-/// of those that fan out. `.Me` is on every page already.
-pub fn Page.prefetch_wants(p: Page, _s: Store) -> Vec<Query> {
+/// What to ask ahead of time so that the page shows something at once: its Wave-1 questions,
+/// matching `Page.wants` (minus `.Me`).
+pub fn Page.prefetch_wants(p: Page, s: Store) -> Vec<Query> {
     let out: Vec<Query> = []
-    if p.repo() is .Some(repo) { out.push(.Repo { repo }) }
-    match p {
-        .Home { search } => out.push(if search.is_empty() { Query.MyRepos } else { .FindRepos { text: search.clone() } })
-        .Code { repo, rev, path } => {
-            out.push(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
-            if path.is_empty() { out.push(.Readme { repo: repo.clone(), rev: rev.clone(), path: "" }) }
-        }
-        .File { repo, rev, path } => {
-            out.push(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() })
-            if is_markdown(path) { out.push(.Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) }
-        }
-        .Commits { repo, rev, path, page } => out.push(.Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page })
-        .Commit { repo, sha } => out.push(.Commit { repo: repo.clone(), sha: sha.clone() })
-        .Releases { repo, page } => out.push(.Releases { repo: repo.clone(), page })
-        .Tickets { repo, pulls, search, page } => out.push(.Tickets { repo: repo.clone(), pulls, search: search.clone(), page })
-        .NewIssue { repo } => out.push(.IssueMeta { repo: repo.clone() })
-        .Thread { repo, number, tab } => {
-            out.push(.Thread { repo: repo.clone(), number })
-            match tab {
-                .Talk => {}
-                .Commits => out.push(.PullCommits { repo: repo.clone(), number })
-                .Checks => out.push(.PullChecks { repo: repo.clone(), number })
-                .Files => out.push(.PullFiles { repo: repo.clone(), number, page: 1 })
-            }
-        }
-        .Actions { repo, workflow, page } => {
-            out.push(.Workflows { repo: repo.clone() })
-            out.push(.Runs { repo: repo.clone(), workflow, page })
-        }
-        .Run { repo, id, .. } => out.push(.Run { repo: repo.clone(), id })
-    }
+    push_wave1_wants(p, s, mut out)
     out
 }
 
@@ -391,12 +400,16 @@ pub fn is_markdown(path: str) -> bool {
     low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx") || low.ends_with(".rst") || low.ends_with(".adoc") || low.ends_with(".org")
 }
 
-/// The question whose answer changes by itself while something runs.
-pub fn Page.live(p: Page) -> Option<Query> {
+/// The questions whose answers change by themselves while something runs.
+pub fn Page.live(p: Page) -> Vec<Query> {
     match p {
-        .Run { repo, id, .. } => .Some(.Run { repo: repo.clone(), id })
-        .Actions { repo, workflow, page } => .Some(.Runs { repo: repo.clone(), workflow, page })
-        .Thread { repo, number, .. } => .Some(.PullChecks { repo: repo.clone(), number })
-        _ => .None
+        .Run { repo, id, job } => if job == 0 {
+            [.Run { repo: repo.clone(), id }, .RunJobs { repo: repo.clone(), id }, .RunArtifacts { repo: repo.clone(), id }]
+        } else {
+            [.Run { repo: repo.clone(), id }, .RunJobs { repo: repo.clone(), id }]
+        }
+        .Actions { repo, workflow, page } => [.Runs { repo: repo.clone(), workflow, page }]
+        .Thread { repo, number, .. } => [.PullChecks { repo: repo.clone(), number }]
+        _ => []
     }
 }

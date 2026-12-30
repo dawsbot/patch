@@ -204,23 +204,17 @@ priv fn App.at_rev(a: App, repo: patch.RepoId, rev: str) -> patch.Page {
 
 /// The latest commit over the list of files, each with the commit that last changed it.
 pub fn files_box(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let .Some(entries) = a.store.dir(repo, rev, path) else {
-        waiting(a, l, mut v, .Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 10)
+    let q = patch.Query.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }
+    let .Some(dir_answer) = a.store.look(q) else {
+        waiting(a, l, mut v, q, 10)
         return
     }
+    let .Dir { entries, newest, all } = dir_answer else { return }
     let st = frame(mut v, l)
-    let first = a.store.look(patch.latest_query(repo, rev, path, entries, 0))
     v.col("files", ui.Box { style: st }) { mut v =>
         v.row("latest", ui.Box { h: .Fixed(54.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-            if first is .Some(.Latest { newest, all, .. }) {
-                if newest is .Some(c) { commit_line(a, l, repo, c, mut v) }
-                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
-                v.row("history", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
-                    icon(mut v, .History, 16.0, l.muted)
-                    say(mut v, if path.is_empty() { patch.plural(all, "Commit", "Commits") } else { "History" }, bold(12.0), l.fg)
-                }
-                on_link(mut v, .Page { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
-            } else { say(mut v, "Loading the latest commit…", regular(14.0), l.muted) }
+            if newest is .Some(c) { commit_line(a, l, repo, c, mut v) } else { v.space() }
+            dir_history_link(l, repo, rev, path, all, mut v)
         }
         if !path.is_empty() {
             rule(mut v, "ru", l.border)
@@ -234,6 +228,15 @@ pub fn files_box(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v
             entry_row(a, l, repo, rev, "e$i", e.name, e.path, e.kind, last, true, mut v)
         }
     }
+}
+
+priv fn dir_history_link(l: Look, repo: patch.RepoId, rev: str, path: str, all: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row("history", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        icon(mut v, .History, 16.0, l.muted)
+        say(mut v, if path.is_empty() && all > 0 { patch.plural(all, "Commit", "Commits") } else { "History" }, bold(12.0), l.fg)
+    }
+    on_link(mut v, .Page { page: .Commits { repo: repo.clone(), rev: rev.clone(), path: path.clone(), page: 1 } })
 }
 
 priv fn nth_commit(answer: patch.Answer, i: u64) -> Option<view patch.Commit> {

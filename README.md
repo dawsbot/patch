@@ -49,7 +49,7 @@ Pages can load before you open them. The account's menu has the choice under Pre
 | On screen-view | Every link that is on screen, once scrolling stops |
 | On render | Every link on the page, up to 20 pages a visit |
 
-Prefetches wait until the open page has loaded, run two at a time, and stop for a minute when GitHub's request limit is
+Prefetches wait until the open page has loaded, run up to six at a time, and stop for a minute when GitHub's request limit is
 used up. The last two choices make at most 30 requests a visit.
 
 ## The inspector

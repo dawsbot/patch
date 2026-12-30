@@ -89,8 +89,9 @@ priv fn run_row(l: Look, repo: patch.RepoId, i: u64, r: patch.Run, wide: bool, m
 pub fn run_page(a: App, l: Look, repo: patch.RepoId, id: u64, job: u64, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.col("run", ui.Box { w: .Fixed(a.full()), gap: 24.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         let q = patch.Query.Run { repo: repo.clone(), id }
-        let .Some(d) = a.store.run(repo, id) else { waiting(a, l, mut v, q, 10); return }
-        let r = d.run
+        let .Some(r) = a.store.run(repo, id) else { waiting(a, l, mut v, q, 10); return }
+        let jobs_q = patch.Query.RunJobs { repo: repo.clone(), id }
+        let jobs = a.store.run_jobs(repo, id)
         v.col("title", ui.Box { gap: 4.0 }) { mut v =>
             v.row("back", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
                 icon_in(mut v, .ArrowLeft, 14.0, l.muted, l.accent)
@@ -111,19 +112,27 @@ pub fn run_page(a: App, l: Look, repo: patch.RepoId, id: u64, job: u64, mut v: u
                 v.col("side", ui.Box { w: .Fixed(256.0), gap: 2.0 }) { mut v =>
                     side_item(mut v, l, "sum", .Some((.Home, l.muted)), "Summary", job == 0, .Page { page: .Run { repo: repo.clone(), id, job: 0 } })
                     v.col("h", ui.Box { h: .Fixed(32.0), justify: .End, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => say(mut v, "Jobs", bold(12.0), l.muted) }
-                    for j in d.jobs { side_item(mut v, l, "j${j.id}", .Some(check_sign(l, j.check)), j.name, job == j.id, .Page { page: .Run { repo: repo.clone(), id, job: j.id } }) }
+                    if jobs is .Some(list) {
+                        for j in list { side_item(mut v, l, "j${j.id}", .Some(check_sign(l, j.check)), j.name, job == j.id, .Page { page: .Run { repo: repo.clone(), id, job: j.id } }) }
+                    } else if a.store.error(jobs_q.clone()) is .None {
+                        bones(mut v, l, "bones", 4)
+                    }
                 }
             }
             v.col("main", ui.Box { w: .Fixed(a.log_w()), gap: 24.0 }) { mut v =>
-                if job == 0 { summary(a, l, repo, d, mut v); return }
-                for j in d.jobs { if j.id == job { job_log(a, l, repo, j, mut v) } }
+                if job == 0 { summary(a, l, repo, r, mut v); return }
+                let .Some(list) = jobs else { waiting(a, l, mut v, jobs_q, 10); return }
+                let found = false
+                for j in list { if j.id == job { job_log(a, l, repo, j, mut v); found = true } }
+                if !found { blank(mut v, l, "none", .Play, "Job not found", "This job is not in the run’s loaded job list.") }
             }
         }
     }
 }
 
-priv fn summary(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: ui.View<Do>) needs { Pictures, Targets } {
-    let r = d.run
+priv fn summary(a: App, l: Look, repo: patch.RepoId, r: patch.Run, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let artifacts = a.store.run_artifacts(repo, r.id)
+    let artifact_count = if artifacts is .Some(xs) { xs.len() } else { 0 }
     v.row("facts", ui.Box { gap: 32.0, align: .Start, pad: ui.Insets.all(16.0), style: frame(mut v, l) }) { mut v =>
         v.col("how", ui.Box { gap: 8.0 }) { mut v =>
             say(mut v, "Triggered via ${r.event.replace("_", " ")} ${patch.when(r.created, l.now)}", regular(12.0), l.muted)
@@ -137,35 +146,42 @@ priv fn summary(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: 
         }
         run_fact(mut v, l, "Status", r.check.word())
         run_fact(mut v, l, "Total duration", if r.check.is_live() { "–" } else { patch.duration(r.updated - r.started) })
-        run_fact(mut v, l, "Artifacts", if d.artifacts.len() == 0 { "–" } else { "${d.artifacts.len()}" })
+        run_fact(mut v, l, "Artifacts", if artifact_count == 0 { "–" } else { "$artifact_count" })
     }
+    let jobs_q = patch.Query.RunJobs { repo: repo.clone(), id: r.id }
+    let jobs = a.store.run_jobs(repo, r.id)
     v.col("jobs", ui.Box { style: frame(mut v, l) }) { mut v =>
         v.col("head", ui.Box { gap: 4.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
             say(mut v, patch.base_name(r.file), bold(16.0), l.fg)
             say(mut v, "on: ${r.event}", regular(12.0), l.muted)
         }
-        if d.jobs.len() == 0 {
-            rule(mut v, "r", l.border)
-            v.col("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, "No jobs ran", regular(14.0), l.muted) }
-        }
-        for i in 0..d.jobs.len() {
-            let j = d.jobs[i]
-            rule(mut v, "r$i", l.border)
-            v.row_ix(i, ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
-                let (sign, ink) = check_sign(l, j.check)
-                icon(mut v, sign, 16.0, ink)
-                line(mut v, "n", j.name, bold(14.0), l.fg, .Fill)
-                say(mut v, if j.ended > j.started && j.started > 0 { patch.duration(j.ended - j.started) } else { j.check.word() }, regular(12.0), l.muted)
+        if jobs is .Some(list) {
+            if list.len() == 0 {
+                rule(mut v, "r", l.border)
+                v.col("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, "No jobs ran", regular(14.0), l.muted) }
             }
-            on_link(mut v, .Page { page: .Run { repo: repo.clone(), id: r.id, job: j.id } })
+            for i in 0..list.len() {
+                let j = list[i]
+                rule(mut v, "r$i", l.border)
+                v.row_ix(i, ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.subtle) }) }) { mut v =>
+                    let (sign, ink) = check_sign(l, j.check)
+                    icon(mut v, sign, 16.0, ink)
+                    line(mut v, "n", j.name, bold(14.0), l.fg, .Fill)
+                    say(mut v, if j.ended > j.started && j.started > 0 { patch.duration(j.ended - j.started) } else { j.check.word() }, regular(12.0), l.muted)
+                }
+                on_link(mut v, .Page { page: .Run { repo: repo.clone(), id: r.id, job: j.id } })
+            }
+        } else {
+            rule(mut v, "r", l.border)
+            v.col("wait", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => waiting(a, l, mut v, jobs_q, 4) }
         }
     }
-    annotations(a, l, repo, d, mut v)
-    if d.artifacts.len() > 0 {
+    if jobs is .Some(list) { annotations(a, l, repo, list, mut v) }
+    if artifacts is .Some(xs) && xs.len() > 0 {
         v.col("artifacts", ui.Box { style: frame(mut v, l) }) { mut v =>
             v.col("head", ui.Box { gap: 4.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v => say(mut v, "Artifacts", bold(16.0), l.fg) }
-            for i in 0..d.artifacts.len() {
-                let x = d.artifacts[i]
+            for i in 0..xs.len() {
+                let x = xs[i]
                 rule(mut v, "r$i", l.border)
                 v.row_ix(i, ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                     icon(mut v, .Package, 16.0, l.muted)
@@ -173,6 +189,12 @@ priv fn summary(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: 
                     say(mut v, if x.expired { "Expired" } else { patch.file_size(x.size) }, regular(12.0), l.muted)
                 }
             }
+        }
+    } else if a.store.error(.RunArtifacts { repo: repo.clone(), id: r.id }) is .Some(e) {
+        v.col("artifacts", ui.Box { style: frame(mut v, l) }) { mut v =>
+            v.col("head", ui.Box { gap: 4.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v => say(mut v, "Artifacts", bold(16.0), l.fg) }
+            rule(mut v, "r", l.border)
+            v.col("err", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, e.message(), regular(14.0), l.muted) }
         }
     }
 }
@@ -185,11 +207,11 @@ priv fn run_fact(mut v: ui.View<Do>, l: Look, name: str, value: str) needs { Pic
 }
 
 /// What the jobs reported: errors first, then warnings.
-priv fn annotations(a: App, l: Look, repo: patch.RepoId, d: patch.RunDetail, mut v: ui.View<Do>) needs { Pictures, Targets } {
+priv fn annotations(a: App, l: Look, repo: patch.RepoId, jobs: Vec<patch.Job>, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let bad: u64 = 0
     let warn: u64 = 0
     let all: Vec<patch.Annotation> = []
-    for j in d.jobs {
+    for j in jobs {
         let .Some(answer) = a.store.look(.Annotations { repo: repo.clone(), job: j.id, name: j.name.clone() }) else { continue }
         let .Annotations { notes } = answer else { continue }
         for n in notes { all.push(n.clone()); if n.is_error { bad += 1 } else if n.is_warning { warn += 1 } }
@@ -239,7 +261,7 @@ priv fn job_log(a: App, l: Look, repo: patch.RepoId, j: patch.Job, mut v: ui.Vie
         rule(mut v, "r", l.border)
         if j.check == .Skipped { v.col("none", ui.Box { align: .Center, pad: ui.Insets.all(48.0) }) { mut v => say(mut v, "This job was skipped", regular(14.0), l.muted) }; return }
         let q = patch.Query.Log { repo: repo.clone(), job: j.id }
-        if a.store.error(q) is .Some(e) { v.col("err", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, if e is .NotFound { "GitHub no longer has this log." } else { e.message() }, regular(14.0), l.muted) } }
+        if !j.check.is_live() && a.store.error(q) is .Some(e) { v.col("err", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, if e is .NotFound { "GitHub no longer has this log." } else { e.message() }, regular(14.0), l.muted) } }
         let y: f32 = 0.0
         v.col("long", ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
             if a.store.look(q) is .Some(.Log { lines }) && a.rows.get_view("log") is .Some(rows) {

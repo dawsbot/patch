@@ -13,7 +13,7 @@ fn repo_info(id: patch.RepoId, issues: u64) -> patch.RepoInfo {
 }
 
 fn dir_answer(name: str) -> patch.Answer {
-    .Dir { entries: [patch.TreeEntry { name: name.clone(), path: name.clone(), kind: .File, size: 1 }] }
+    .Dir { entries: [patch.TreeEntry { name: name.clone(), path: name.clone(), kind: .File, size: 1 }], newest: .None, all: 0 }
 }
 
 fn tickets_answer(total: u64) -> patch.Answer { .Tickets { tickets: [], total, open: total, closed: 0 } }
@@ -608,7 +608,7 @@ test "a prefetch respects a staleTime that is longer than its own" {
     assert keys(s.take_prefetch_jobs(patch.APP_STALE_MS)) == [q.key()]
 }
 
-test "prefetches wait for the view, two at a time, and the queue has an end" {
+test "prefetches wait for the view, up to MAX_PREFETCH_INFLIGHT at a time, and the queue has an end" {
     let s = patch.Store.new()
     s.sync([patch.Query.MyRepos], 1, 0)
     s.prefetch([thread_q(n) for n in 0..40], 0)
@@ -619,14 +619,16 @@ test "prefetches wait for the view, two at a time, and the queue has an end" {
     assert s.take_prefetch_jobs(0).len() == 0
     s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(repos_answer()) }, 10)
 
-    assert keys(s.take_prefetch_jobs(10)) == keys([thread_q(0), thread_q(1)])
+    let first_wave = s.take_prefetch_jobs(10)
+    assert first_wave.len() == patch.MAX_PREFETCH_INFLIGHT && patch.MAX_PREFETCH_INFLIGHT == 6
+    assert keys(first_wave) == keys([thread_q(n) for n in 0..6])
     assert s.prefetch_flying == patch.MAX_PREFETCH_INFLIGHT && s.flying == 0 && !s.is_loading(thread_q(0))
     assert s.take_prefetch_jobs(10).len() == 0
     s.land(patch.Landed { key: thread_q(1).key(), result: .Ok(repos_answer()) }, 20)
-    assert keys(s.take_prefetch_jobs(20)) == [thread_q(2).key()]
+    assert keys(s.take_prefetch_jobs(20)) == [thread_q(6).key()]
     // All 24 that fitted go out in the end, and none of the others.
     let done: u64 = 1
-    let out: Vec<patch.Query> = [thread_q(0), thread_q(2)]
+    let out: Vec<patch.Query> = [thread_q(0), thread_q(2), thread_q(3), thread_q(4), thread_q(5), thread_q(6)]
     while out.len() > 0 {
         for q in out { s.land(patch.Landed { key: q.key(), result: .Ok(repos_answer()) }, 30); done += 1 }
         out = s.take_prefetch_jobs(30)
@@ -828,7 +830,7 @@ test "a stale prefetch that hits the limit still stops the others" {
     for why in [patch.ApiError.RateLimited, .SignedOut, .NoCli] {
         let s = patch.Store.new()
         s.prefetch([about.clone(), thread_q(1), thread_q(2), thread_q(3)], 0)
-        assert s.take_prefetch_jobs(0).len() == 2
+        assert s.take_prefetch_jobs(0).len() == 4
         s.sync([about.clone()], 1, 0)
         s.drop_issues(repo())
         s.land(patch.Landed { key: about.key(), result: .Err(why.clone()) }, 10)
@@ -875,7 +877,12 @@ test "checks that were only prefetched aren't followed live" {
 test "a prefetch costs its requests, without those that wouldn't go out" {
     let s = patch.Store.new()
     let r = repo()
-    assert patch.Query.Run { repo: r.clone(), id: 1 }.prefetch_cost() == 7 && patch.Query.PullCommits { repo: r.clone(), number: 1 }.prefetch_cost() == 3
+    assert patch.Query.Run { repo: r.clone(), id: 1 }.prefetch_cost() == 1
+    assert patch.Query.RunJobs { repo: r.clone(), id: 1 }.prefetch_cost() == 5
+    assert patch.Query.RunArtifacts { repo: r.clone(), id: 1 }.prefetch_cost() == 1
+    assert patch.Query.PullCommits { repo: r.clone(), number: 1 }.prefetch_cost() == 3
+    assert patch.Query.ReviewThreads { repo: r.clone(), number: 1 }.prefetch_cost() == 3
+    assert patch.Query.Contributors { repo: r.clone() }.prefetch_cost() == 2
     assert thread_q(1).prefetch_cost() == 1
     let qs = patch.Page.Run { repo: r.clone(), id: 1, job: 0 }.prefetch_wants(s)
     assert s.prefetch_cost(qs, 0) == 8
@@ -968,12 +975,12 @@ test "a prefetch is followed from the queue to the page" {
     s.sync([.Me], 1, 0)
     let _ = s.take_jobs()
     s.land(patch.Landed { key: "me", result: .Ok(me_answer("mona")) }, 10)
-    s.prefetch([.Me, dir_q("x"), dir_q("y"), dir_q("z")], 100)
-    assert said(s, "Skipped (active)") == 1 && said(s, "Queued, number") == 3
+    s.prefetch([.Me, dir_q("x"), dir_q("y"), dir_q("a"), dir_q("b"), dir_q("c"), dir_q("d"), dir_q("z")], 100)
+    assert said(s, "Skipped (active)") == 1 && said(s, "Queued, number") == 7
     assert seen(s, dir_q("y"), 100).state == .Queued { place: 2 } && seen(s, dir_q("y"), 100).duration_ms is .None
     s.prefetch([dir_q("x"), dir_q("x")], 200)
     assert said(s, "Skipped (queued)") == 1
-    assert s.take_prefetch_jobs(1_000).len() == 2 && said(s, "PF request out") == 2
+    assert s.take_prefetch_jobs(1_000).len() == patch.MAX_PREFETCH_INFLIGHT && said(s, "PF request out") == patch.MAX_PREFETCH_INFLIGHT
     s.prefetch([dir_q("x")], 1_100)
     assert said(s, "Skipped (inflight)") == 1
     let x = seen(s, dir_q("x"), 1_300)
@@ -1151,4 +1158,235 @@ test "keys and spans of time read on one line" {
     assert patch.key_title("dir a/b :") == "dir a/b" && patch.key_title("dir a/b main:src") == "dir a/b main:src" && patch.key_title("me") == "me"
     assert patch.key_title("latest0 a/b :\nsrc\nx.rs") == "latest0 a/b (2 names)" && patch.key_title("latest0 a/b :x\n") == "latest0 a/b :x"
     assert [patch.span(n) for n in [0u64, 850, 1_250, 42_900, 258_000]] == ["0 ms", "850 ms", "1.2s", "42s", "4m 18s"]
+}
+
+fn make_run(id: u64, check: patch.Check, pull: u64) -> patch.Run {
+    patch.Run {
+        id, number: id, attempt: 1, title: "CI", workflow: "CI", workflow_id: 1, file: ".github/workflows/ci.yml",
+        event: "push", check, branch: "main", sha: "abc", actor: patch.Actor { login: "mona", avatar: "" },
+        created: 0, started: 0, updated: 0, pull,
+    }
+}
+
+fn make_job(id: u64, check: patch.Check) -> patch.Job {
+    patch.Job { id, name: "job$id", check, started: 0, ended: 0, steps: [], runner: "ubuntu" }
+}
+
+fn make_thread(number: u64, state: patch.TicketState, is_pull: bool, move linked: Vec<patch.Linked>) -> patch.Thread {
+    let actor = patch.Actor { login: "mona", avatar: "" }
+    patch.Thread {
+        number, title: "T", state, labels: [], assignees: [], milestone: "", milestone_done: 0,
+        participants: [], participant_count: 0, comments: 0,
+        opening: patch.Comment { by: actor, role: "", at: 0, body: patch.Doc.empty(), reactions: [] },
+        linked, events: [], more: "",
+        pull: if is_pull {
+            .Some(patch.Pull {
+                head: "f", base: "main", head_owner: "a", additions: 1, deletions: 0, files: 1, commits: 1, check: .Passed,
+                merged_by: "", merged_at: 0, decision: "", mergeable: "MERGEABLE", reviewers: [],
+            })
+        } else { .None },
+    }
+}
+
+test "Store.known_pull identifies PRs across Tickets, Thread.linked, Run, Runs, and Thread without repo prefix collisions" {
+    let s = patch.Store.new()
+    let r = repo("b")
+    let r2 = repo("b2")
+    let actor = patch.Actor { login: "mona", avatar: "" }
+
+    // Unknown and 0 return None.
+    assert s.known_pull(r, 0) is .None && s.known_pull(r, 10) is .None
+
+    // Cached Tickets on r2 ("a/b2") must NOT collide with r ("a/b").
+    let t_r2 = patch.Ticket {
+        number: 10, title: "PR in b2", is_pull: true, state: .Open, author: actor.clone(), created: 0, closed: 0,
+        labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0,
+    }
+    s.land(patch.Landed { key: patch.Query.Tickets { repo: r2.clone(), pulls: true, search: patch.OPEN, page: 1 }.key(), result: .Ok(.Tickets { tickets: [t_r2], total: 1, open: 1, closed: 0 }) }, 10)
+    assert s.known_pull(r, 10) is .None
+    assert s.known_pull(r2, 10) == .Some(.Open)
+
+    // Cached Tickets on r: PRs return state, Issues return None.
+    let pr_open = patch.Ticket { number: 11, title: "Open PR", is_pull: true, state: .Open, author: actor.clone(), created: 0, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    let pr_draft = patch.Ticket { number: 12, title: "Draft PR", is_pull: true, state: .Draft, author: actor.clone(), created: 0, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    let pr_merged = patch.Ticket { number: 13, title: "Merged PR", is_pull: true, state: .Merged, author: actor.clone(), created: 0, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    let issue_open = patch.Ticket { number: 14, title: "Issue", is_pull: false, state: .Open, author: actor, created: 0, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    s.land(patch.Landed { key: patch.Query.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 }.key(), result: .Ok(.Tickets { tickets: [pr_open, pr_draft, pr_merged, issue_open], total: 4, open: 3, closed: 1 }) }, 10)
+    assert s.known_pull(r, 11) == .Some(.Open)
+    assert s.known_pull(r, 12) == .Some(.Draft)
+    assert s.known_pull(r, 13) == .Some(.Merged)
+    assert s.known_pull(r, 14) is .None
+
+    // Cached Thread.linked: same-repo PR returns state, cross-repo PR is ignored, Issue returns None.
+    let issue_with_links = make_thread(20, .Open, false, [
+        patch.Linked { number: 21, title: "Linked PR", state: .Draft, is_pull: true, repo: "a/b" },
+        patch.Linked { number: 22, title: "Linked Issue", state: .Open, is_pull: false, repo: "a/b" },
+        patch.Linked { number: 23, title: "Cross-repo PR", state: .Open, is_pull: true, repo: "other/repo" },
+    ])
+    s.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 20 }.key(), result: .Ok(.Thread { thread: issue_with_links }) }, 10)
+    assert s.known_pull(r, 20) is .None
+    assert s.known_pull(r, 21) == .Some(.Draft)
+    assert s.known_pull(r, 22) is .None
+    assert s.known_pull(r, 23) is .None
+
+    // Newer cached Tickets search deterministically wins over an older cached search for the same PR.
+    let pr_newer_merged = patch.Ticket { number: 11, title: "Open PR", is_pull: true, state: .Merged, author: patch.Actor { login: "mona", avatar: "" }, created: 0, closed: 0, labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0 }
+    s.land(patch.Landed { key: patch.Query.Tickets { repo: r.clone(), pulls: true, search: "is:closed", page: 1 }.key(), result: .Ok(.Tickets { tickets: [pr_newer_merged], total: 1, open: 0, closed: 1 }) }, 15)
+    assert s.known_pull(r, 11) == .Some(.Merged)
+
+    // Cached Run and Runs: matching pull returns Some(Open), other repo does not collide.
+    s.land(patch.Landed { key: patch.Query.Run { repo: r.clone(), id: 1 }.key(), result: .Ok(.Run { run: make_run(1, .Passed, 30) }) }, 10)
+    s.land(patch.Landed { key: patch.Query.Runs { repo: r.clone(), workflow: 0, page: 1 }.key(), result: .Ok(.Runs { runs: [make_run(2, .Passed, 31)], total: 1 }) }, 10)
+    s.land(patch.Landed { key: patch.Query.Run { repo: r2.clone(), id: 3 }.key(), result: .Ok(.Run { run: make_run(3, .Passed, 32) }) }, 10)
+    assert s.known_pull(r, 30) == .Some(.Open)
+    assert s.known_pull(r, 31) == .Some(.Open)
+    assert s.known_pull(r, 32) is .None
+    assert s.known_pull(r2, 32) == .Some(.Open)
+
+    // Cached Thread overrides Tickets/Run: PR 11 updated to Merged, and Issue 30 overrides Run.
+    s.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 11 }.key(), result: .Ok(.Thread { thread: make_thread(11, .Merged, true, []) }) }, 20)
+    s.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 30 }.key(), result: .Ok(.Thread { thread: make_thread(30, .Open, false, []) }) }, 20)
+    assert s.known_pull(r, 11) == .Some(.Merged)
+    assert s.known_pull(r, 30) is .None
+
+    // Cold-start PR Talk URL: Wave 1 asks only Thread, then Wave 2 discovers ReviewThreads + PullChecks once Thread lands.
+    let s_cold = patch.Store.new()
+    let talk = patch.Page.Thread { repo: r.clone(), number: 99, tab: .Talk }
+    s_cold.sync(talk.wants(s_cold), 1, 0)
+    assert keys(s_cold.take_jobs()) == ["me", "repo a/b", "thread a/b 99"]
+    s_cold.land(patch.Landed { key: patch.Query.Thread { repo: r.clone(), number: 99 }.key(), result: .Ok(.Thread { thread: make_thread(99, .Open, true, []) }) }, 10)
+    s_cold.sync(talk.wants(s_cold), 1, 10)
+    assert keys(s_cold.take_jobs()) == ["review-threads a/b 99", "checks a/b 99"]
+}
+
+test "live-job speculative Log NotFound clears when dropped from active and refetches when job finishes in same epoch" {
+    let r = repo()
+    let page = patch.Page.Run { repo: r.clone(), id: 8, job: 9 }
+    let q_jobs = patch.Query.RunJobs { repo: r.clone(), id: 8 }
+    let q_log = patch.Query.Log { repo: r.clone(), job: 9 }
+
+    // Ordering 1: Log returns NotFound BEFORE RunJobs lands with job Running.
+    let s = patch.Store.new()
+    s.sync(page.wants(s), 1, 1_000)
+    let wave1 = keys(s.take_jobs())
+    assert wave1.contains(q_jobs.key()) && wave1.contains(q_log.key()) && !wave1.contains(patch.Query.RunArtifacts { repo: r.clone(), id: 8 }.key())
+    s.land(patch.Landed { key: q_log.key(), result: .Err(.NotFound) }, 1_050)
+    assert s.error(q_log.clone()) is .Some(.NotFound)
+    s.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Running)] }) }, 1_100)
+    // Re-syncing in the SAME epoch drops Log from active and clears its speculative NotFound!
+    s.sync(page.wants(s), 1, 1_100)
+    assert s.error(q_log.clone()) is .None && s.take_jobs().len() == 0
+    // Later, live poll updates RunJobs so job 9 finishes (still epoch 1): Log re-enters active and fetches!
+    s.poll(q_jobs.clone(), 6_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 6_100)
+    s.sync(page.wants(s), 1, 6_100)
+    assert keys(s.take_jobs()) == [q_log.key()]
+
+    // Ordering 2: RunJobs lands with job Running BEFORE speculative Log NotFound lands.
+    let s2 = patch.Store.new()
+    s2.sync(page.wants(s2), 1, 1_000)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Running)] }) }, 1_050)
+    s2.sync(page.wants(s2), 1, 1_050)
+    // Log is now inactive; its in-flight NotFound lands and is discarded immediately.
+    s2.land(patch.Landed { key: q_log.key(), result: .Err(.NotFound) }, 1_100)
+    assert s2.error(q_log.clone()) is .None
+    // Once job 9 finishes in the same epoch, Log fetches cleanly.
+    s2.poll(q_jobs.clone(), 6_000)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 6_100)
+    s2.sync(page.wants(s2), 1, 6_100)
+    assert keys(s2.take_jobs()) == [q_log.key()]
+
+    // Finished job whose log truly expired stays errored and NEVER loops in the same epoch.
+    let s3 = patch.Store.new()
+    s3.sync(page.wants(s3), 1, 1_000)
+    let _ = s3.take_jobs()
+    s3.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 1_050)
+    s3.sync(page.wants(s3), 1, 1_050)
+    assert s3.take_jobs().len() == 0
+    s3.land(patch.Landed { key: q_log.key(), result: .Err(.NotFound) }, 1_100)
+    s3.sync(page.wants(s3), 1, 1_100)
+    assert s3.error(q_log.clone()) is .Some(.NotFound) && s3.take_jobs().len() == 0
+
+    // Ordering 3: speculative Log is STILL in flight while job transitions Running -> Passed before old 404 returns.
+    let s4 = patch.Store.new()
+    s4.sync(page.wants(s4), 1, 1_000)
+    let _ = s4.take_jobs()
+    s4.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Running)] }) }, 1_050)
+    s4.sync(page.wants(s4), 1, 1_050)
+    // Job finishes while the original speculative Log is still in flight.
+    s4.poll(q_jobs.clone(), 6_000)
+    let _ = s4.take_jobs()
+    s4.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 6_050)
+    s4.sync(page.wants(s4), 1, 6_050)
+    // Old speculative 404 lands and is discarded as stale, so the next sync fetches the real log!
+    s4.land(patch.Landed { key: q_log.key(), result: .Err(.NotFound) }, 6_100)
+    assert s4.error(q_log.clone()) is .None
+    s4.sync(page.wants(s4), 1, 6_100)
+    assert keys(s4.take_jobs()) == [q_log.key()]
+}
+
+test "Store.is_live follows both split Run and RunJobs while active and stops on terminal errors" {
+    let r = repo()
+    let page = patch.Page.Run { repo: r.clone(), id: 8, job: 0 }
+    let q_run = patch.Query.Run { repo: r.clone(), id: 8 }
+    let q_jobs = patch.Query.RunJobs { repo: r.clone(), id: 8 }
+
+    let s = patch.Store.new()
+    s.sync(page.wants(s), 1, 0)
+    let _ = s.take_jobs()
+    // Run Passed, but a job is still Running -> live!
+    s.land(patch.Landed { key: q_run.key(), result: .Ok(.Run { run: make_run(8, .Passed, 0) }) }, 10)
+    s.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Running)] }) }, 10)
+    assert s.is_live(page)
+
+    // Direction 1: RunJobs poll fails terminally while Run is Passed -> must NOT keep polling Run forever!
+    s.poll(q_jobs.clone(), 5_000)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: q_jobs.key(), result: .Err(.RateLimited) }, 5_050)
+    assert !s.is_live(page)
+
+    // Direction 2: Run is Queued and its poll fails terminally while RunJobs is Passed -> must NOT keep polling RunJobs!
+    let s2 = patch.Store.new()
+    s2.sync(page.wants(s2), 1, 0)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed { key: q_run.key(), result: .Ok(.Run { run: make_run(8, .Queued, 0) }) }, 10)
+    s2.land(patch.Landed { key: q_jobs.key(), result: .Ok(.RunJobs { jobs: [make_job(9, .Passed)] }) }, 10)
+    assert s2.is_live(page)
+    s2.poll(q_run.clone(), 5_000)
+    let _ = s2.take_jobs()
+    s2.land(patch.Landed { key: q_run.key(), result: .Err(.RateLimited) }, 5_050)
+    assert !s2.is_live(page)
+
+    // Inactive (navigated away) -> not live.
+    s.sync([patch.Query.MyRepos], 2, 6_000)
+    assert !s.is_live(page)
+}
+
+test "MAX_PREFETCH_INFLIGHT dispatches a full multi-query Wave-1 batch concurrently and pauses for foreground work" {
+    let s = patch.Store.new()
+    let r = repo()
+    let md_file = patch.Page.File { repo: r.clone(), rev: "", path: "README.md" }
+    let qs = md_file.prefetch_wants(s)
+    assert qs.len() == 5
+
+    // Foreground query active -> prefetch waits.
+    s.sync([patch.Query.MyRepos], 1, 0)
+    s.prefetch(qs.clone(), 0)
+    assert s.take_prefetch_jobs(0).len() == 0
+    let _ = s.take_jobs()
+    assert s.take_prefetch_jobs(0).len() == 0
+
+    // Foreground query retrying -> prefetch still waits.
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Err(.Offline) }, 10)
+    assert s.take_prefetch_jobs(10).len() == 0
+
+    // Foreground finishes -> all 5 Wave-1 prefetch queries dispatch in a single concurrent wave!
+    s.tick(1_010)
+    let _ = s.take_jobs()
+    s.land(patch.Landed { key: patch.Query.MyRepos.key(), result: .Ok(repos_answer()) }, 1_050)
+    let dispatched = keys(s.take_prefetch_jobs(1_050))
+    assert dispatched == keys(qs) && s.prefetch_flying == 5
 }

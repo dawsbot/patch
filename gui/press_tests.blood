@@ -194,7 +194,7 @@ fn about() -> patch.RepoInfo {
 fn answer(q: patch.Query) -> Option<patch.Answer> {
     .Some(match q {
         .Repo { .. } => .Repo { info: about() }
-        .Dir { .. } => .Dir { entries: [patch.TreeEntry { name: "src", path: "src", kind: .Dir, size: 0 }, patch.TreeEntry { name: "x.rs", path: "x.rs", kind: .File, size: 1 }] }
+        .Dir { .. } => .Dir { entries: [patch.TreeEntry { name: "src", path: "src", kind: .Dir, size: 0 }, patch.TreeEntry { name: "x.rs", path: "x.rs", kind: .File, size: 1 }], newest: .Some(commit("abcdef0123")), all: 9 }
         .Latest { .. } => .Latest { newest: .Some(commit("abcdef0123")), all: 9, each: [.Some(commit("abcdef0123")), .None] }
         .Contributors { .. } => .People { people: [mona()], total: 20 }
         .Paths { .. } => .Paths { paths: ["src/", "src/x.rs", "y.rs"], is_cut: false }

@@ -124,7 +124,7 @@ fn Desk.rows(d: Desk) -> Vec<str> { [x.key.clone() for x in d.a.store.inspect(d.
 fn Desk.cached(mut d: Desk, i: u64) {
     d.a.store.prefetch([.Dir { repo: repo(i), rev: "", path: "" }], d.a.now_ms)
     let _ = d.a.store.take_prefetch_jobs(d.a.now_ms)
-    d.a.land(patch.Landed { key: dir_key(i), result: .Ok(.Dir { entries: [] }) })
+    d.a.land(patch.Landed { key: dir_key(i), result: .Ok(.Dir { entries: [], newest: .None, all: 0 }) })
 }
 
 fn pane(d: Desk) -> ui.Rect { d.w.rect_of(root().child("page${d.a.visit}")) ?? NOWHERE }
@@ -284,7 +284,7 @@ test "a query is asked again from its details" {
     d.click(act(dir_key(7), "refetch"))
     assert d.asked().is_empty()
     d.a.now_ms += 250
-    d.a.land(patch.Landed { key: dir_key(7), result: .Ok(.Dir { entries: [] }) })
+    d.a.land(patch.Landed { key: dir_key(7), result: .Ok(.Dir { entries: [], newest: .None, all: 0 }) })
     d.show()
     assert d.says("250 ms")
 }
@@ -356,7 +356,7 @@ test "one link is prefetched from the panel, whatever the mode" {
     let id = at(["devtools-prefetch", "in"]).child("link").index(0).child("load")
     d.click(id)
     assert d.status(code(0)) == "Queued" && d.said("Prefetch from the inspector: a/r0") == 1 && d.a.visit == 0
-    assert d.ahead(0) == ["repo a/r0", "dir a/r0 :"] && d.status(code(0)) == "Prefetching"
+    assert d.ahead(0) == ["repo a/r0", "dir a/r0 :", "readme a/r0 :", "contributors a/r0"] && d.status(code(0)) == "Prefetching"
 }
 
 /// Points at the first link.
@@ -374,7 +374,7 @@ test "a link that is pointed at says how far along it is" {
     d.show()
     assert d.a.prefetcher.pointer_dwell(d.a.now_ms) == .Some(patch_gui.Dwell { ms: 80, is_done: false })
     assert d.says("80 / 120 ms")
-    assert d.ahead(40).len() == 2 && d.status(code(0)) == "Prefetching"
+    assert d.ahead(40).len() == 4 && d.status(code(0)) == "Prefetching"
     assert d.says("Fired ✓") && d.said("Pointer rested 120 ms on a/r0: intent fired") == 1
 }
 
@@ -411,7 +411,7 @@ test "links beyond a visit's budget say so" {
     }
     assert d.a.prefetcher.spent() == patch_gui.MAX_BULK_COST && d.status(code(0)).starts_with("Cached") && d.status(code(15)) == "Over budget (30/30)"
     d.a.now_ms += patch.PREFETCH_FRESH_MS
-    assert d.status(code(0)) == "Done this visit" && d.said("Skipped 10 pages: over this visit's budget (30/30 requests)") == 1 && d.said("Page drawn: 20 more pages") == 1
+    assert d.status(code(0)) == "Done this visit" && d.said("Skipped 14 pages: over this visit's budget (30/30 requests)") == 1 && d.said("Page drawn: 20 more pages") == 1
 }
 
 test "the log stays still while nothing happens" {
@@ -471,7 +471,7 @@ test "copying the log takes everything along" {
     d.click(at(["head", "title", "copy"]))
     assert d.a.chores.len() == 1 && d.a.chores[0] is .Copy { text }
         && text.contains("Page: https://github.com") && text.contains("Mode: On hover / focus") && text.contains("[FRESH 1m 0s] me · FG · 0 ms · Signed in as mona")
-        && text.contains("[Ready] a/r0 · 3 requests · visible") && text.contains("+0.0s [Nav] Visit #0: home")
+        && text.contains("[Ready] a/r0 · 5 requests · visible") && text.contains("+0.0s [Nav] Visit #0: home")
     assert d.says("Copied")
     d.a.now_ms += 2_000
     d.show()

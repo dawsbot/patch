@@ -331,7 +331,7 @@ pub fn App.act(mut a: App, move act: Do) {
         .Sized { w, h } => { a.w = w; a.h = h; a.draft.body.settle(a.sheet(), false) }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}
-        .Poll => { if a.page.live() is .Some(q) { a.store.poll(move q, a.now_ms) } }
+        .Poll => { for q in move a.page.live() { a.store.poll(move q, a.now_ms) } }
         .CheckUpdate => if !a.update.is_busy() {
             a.update = .Checking { manual: true }
             a.restart_failed = false

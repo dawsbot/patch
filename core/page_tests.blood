@@ -111,7 +111,7 @@ test "a page asks for more once it knows more" {
     s.sync(page.wants(s), 1, 0)
     assert s.take_jobs().len() == 0
     let e = patch.TreeEntry { name: "x", path: "x", kind: .File, size: 1 }
-    s.land(patch.Landed { key: patch.Query.Dir { repo: repo.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries: [e] }) }, 10)
+    s.land(patch.Landed { key: patch.Query.Dir { repo: repo.clone(), rev: "", path: "" }.key(), result: .Ok(.Dir { entries: [e], newest: .None, all: 0 }) }, 10)
     s.sync(page.wants(s), 1, 10)
     let more = s.take_jobs()
     assert more.len() == 1 && more[0] is .Latest { .. }
@@ -119,34 +119,153 @@ test "a page asks for more once it knows more" {
     assert s.error(.Repo { repo }) is .Some(.NotFound)
 }
 
-test "a page is prefetched with its main questions, and never fans out" {
+fn actor(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+
+fn ticket(number: u64, is_pull: bool, state: patch.TicketState) -> patch.Ticket {
+    patch.Ticket {
+        number, title: "T", is_pull, state, author: actor("mona"), created: 0, closed: 0,
+        labels: [], assignees: [], comments: 0, milestone: "", check: .None, review: "", linked: 0,
+    }
+}
+
+test "Wave-1 parity between Page.wants (minus Me) and Page.prefetch_wants across all pages" {
     let r = patch.RepoId { owner: "a", name: "b" }
     let cases: Vec<(patch.Page, Vec<str>)> = [
         (.Home { search: "" }, ["my-repos"]),
         (.Home { search: "cli" }, ["find-repos cli"]),
-        (.Code { repo: r.clone(), rev: "", path: "" }, ["repo a/b", "dir a/b :", "readme a/b :"]),
-        (.Code { repo: r.clone(), rev: "dev", path: "src" }, ["repo a/b", "dir a/b dev:src"]),
-        (.File { repo: r.clone(), rev: "", path: "x.rs" }, ["repo a/b", "blob a/b :x.rs"]),
-        (.File { repo: r.clone(), rev: "", path: "x.md" }, ["repo a/b", "blob a/b :x.md", "page a/b :x.md"]),
+        (.Code { repo: r.clone(), rev: "", path: "" }, ["repo a/b", "dir a/b :", "readme a/b :", "contributors a/b"]),
+        (.Code { repo: r.clone(), rev: "dev", path: "src" }, ["repo a/b", "dir a/b dev:src", "paths a/b dev"]),
+        (.File { repo: r.clone(), rev: "", path: "x.rs" }, ["repo a/b", "blob a/b :x.rs", "latest0 a/b :x.rs\n", "paths a/b "]),
+        (.File { repo: r.clone(), rev: "", path: "x.md" }, ["repo a/b", "blob a/b :x.md", "page a/b :x.md", "latest0 a/b :x.md\n", "paths a/b "]),
         (.Commits { repo: r.clone(), rev: "dev", path: "x", page: 2 }, ["repo a/b", "commits2 a/b dev:x"]),
         (.Commit { repo: r.clone(), sha: "abc" }, ["repo a/b", "commit a/b abc"]),
         (.Releases { repo: r.clone(), page: 1 }, ["repo a/b", "releases1 a/b"]),
         (.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 3 }, ["repo a/b", "tickets3 a/b true is:open"]),
         (.NewIssue { repo: r.clone() }, ["repo a/b", "issue-meta a/b"]),
         (.Thread { repo: r.clone(), number: 7, tab: .Talk }, ["repo a/b", "thread a/b 7"]),
-        (.Thread { repo: r.clone(), number: 7, tab: .Files }, ["repo a/b", "thread a/b 7", "files1 a/b 7"]),
+        (.Thread { repo: r.clone(), number: 7, tab: .Files }, ["repo a/b", "thread a/b 7", "files1 a/b 7", "review-threads a/b 7"]),
         (.Thread { repo: r.clone(), number: 7, tab: .Commits }, ["repo a/b", "thread a/b 7", "pull-commits a/b 7"]),
         (.Thread { repo: r.clone(), number: 7, tab: .Checks }, ["repo a/b", "thread a/b 7", "checks a/b 7"]),
         (.Actions { repo: r.clone(), workflow: 5, page: 2 }, ["repo a/b", "workflows a/b", "runs2 a/b 5"]),
-        (.Run { repo: r.clone(), id: 8, job: 9 }, ["repo a/b", "run a/b 8"]),
+        (.Run { repo: r.clone(), id: 8, job: 0 }, ["repo a/b", "run a/b 8", "run-jobs a/b 8", "run-artifacts a/b 8"]),
+        (.Run { repo: r.clone(), id: 8, job: 9 }, ["repo a/b", "run a/b 8", "run-jobs a/b 8", "log a/b 9"]),
     ]
     let s = patch.Store.new()
     for c in cases {
-        let asked = [q.key() for q in c.0.prefetch_wants(s)]
-        assert asked == c.1
-        // The page asks each of them itself in the end. A thread's tab has to wait for the thread.
-        if c.0 is .Thread { .. } { continue }
+        let prefetched = [q.key() for q in c.0.prefetch_wants(s)]
         let wanted = [q.key() for q in c.0.wants(s)]
-        for key in asked { assert wanted.contains(key) }
+        assert prefetched == c.1
+        assert wanted.len() == prefetched.len() + 1 && wanted[0] == "me"
+        assert wanted.slice(1, wanted.len()) == prefetched
     }
+
+    // With cached Tickets distinguishing Issues from Open/Draft/Merged PRs, Talk has Wave-1 parity too.
+    let s2 = patch.Store.new()
+    let list_q = patch.Query.Tickets { repo: r.clone(), pulls: true, search: patch.OPEN, page: 1 }
+    s2.land(patch.Landed {
+        key: list_q.key(),
+        result: .Ok(.Tickets {
+            tickets: [ticket(1, false, .Open), ticket(2, true, .Open), ticket(3, true, .Draft), ticket(4, true, .Merged)],
+            total: 4, open: 3, closed: 1,
+        }),
+    }, 10)
+    let pr_cases: Vec<(patch.Page, Vec<str>)> = [
+        (.Thread { repo: r.clone(), number: 1, tab: .Talk }, ["repo a/b", "thread a/b 1"]),
+        (.Thread { repo: r.clone(), number: 2, tab: .Talk }, ["repo a/b", "thread a/b 2", "review-threads a/b 2", "checks a/b 2"]),
+        (.Thread { repo: r.clone(), number: 3, tab: .Talk }, ["repo a/b", "thread a/b 3", "review-threads a/b 3", "checks a/b 3"]),
+        (.Thread { repo: r.clone(), number: 4, tab: .Talk }, ["repo a/b", "thread a/b 4", "review-threads a/b 4"]),
+    ]
+    for c in pr_cases {
+        let prefetched = [q.key() for q in c.0.prefetch_wants(s2)]
+        let wanted = [q.key() for q in c.0.wants(s2)]
+        assert prefetched == c.1
+        assert wanted.len() == prefetched.len() + 1 && wanted[0] == "me"
+        assert wanted.slice(1, wanted.len()) == prefetched
+    }
+}
+
+/// Mock GitHub layer that captures each request and returns a fixed JSON body.
+layer MockGitHub(seen: std.sync.Channel<str>, move body: str): patch.GitHub {
+    fn send(r: patch.Request) -> Vec<u8> fails { patch.ApiError } {
+        let desc = match r {
+            .Graph { query, vars } => {
+                let s = query.clone()
+                for v in vars { s.push(" | ${v.0}=${v.1}") }
+                s
+            }
+            .Rest { path, .. } => "GET $path"
+            .Post { path, .. } => "POST $path"
+        }
+        let _ = seen.try_send(desc)
+        std.bytes.of_str(body)
+    }
+}
+
+test "Dir fetches tree entries, latest commit, and commit count in one GraphQL request" {
+    let r = patch.RepoId { owner: "a", name: "b" }
+    let payload = "{\"data\":{\"repository\":{\"tree\":{\"entries\":[{\"name\":\"z.rs\",\"path\":\"src/z.rs\",\"type\":\"blob\",\"mode\":33188,\"object\":{\"byteSize\":42}},{\"name\":\"sub\",\"path\":\"src/sub\",\"type\":\"tree\",\"mode\":16384,\"object\":{}}]},\"head\":{\"top\":{\"totalCount\":17,\"nodes\":[{\"oid\":\"deadbeef1234\",\"messageHeadline\":\"Fix waterfall\",\"messageBody\":\"\",\"committedDate\":\"2026-01-02T03:04:05Z\",\"author\":{\"name\":\"Mona\",\"avatarUrl\":\"\",\"user\":{\"login\":\"mona\",\"avatarUrl\":\"https://avatars.githubusercontent.com/u/1\"}},\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}]}}}}}"
+    let seen = std.sync.Channel.new<str>(4)
+    let ans = provide { MockGitHub(seen, payload) } {
+        try patch.Query.Dir { repo: r.clone(), rev: "main", path: "src" }.run()
+    }
+    let reqs = std.sync.Channel.into_vec(move seen)
+    assert reqs.len() == 1
+    assert reqs[0].contains("tree:object(expression:$$e)") && reqs[0].contains("head:object(expression:$$r)")
+    assert reqs[0].contains("path:\"src\"") && reqs[0].contains("e=main:src") && reqs[0].contains("r=main")
+    assert ans is .Ok(.Dir { entries, newest, all })
+        && all == 17
+        && entries.len() == 2 && entries[0].name == "sub" && entries[0].kind == .Dir && entries[1].name == "z.rs" && entries[1].size == 42
+        && newest is .Some(c) && c.sha == "deadbeef1234" && c.title == "Fix waterfall" && c.author.login == "mona" && c.check == .Passed
+
+    // Latest with names omits redundant top:history; Latest with empty names (for .File) keeps it.
+    let seen_file = std.sync.Channel.new<str>(4)
+    let file_payload = "{\"data\":{\"repository\":{\"object\":{\"top\":{\"totalCount\":5,\"nodes\":[{\"oid\":\"abc123\",\"messageHeadline\":\"Edit file\",\"messageBody\":\"\",\"committedDate\":\"2026-01-02T03:04:05Z\",\"author\":{\"name\":\"Mona\",\"avatarUrl\":\"\",\"user\":{\"login\":\"mona\",\"avatarUrl\":\"\"}},\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}]}}}}}"
+    let file_ans = provide { MockGitHub(seen_file, file_payload) } {
+        try patch.Query.Latest { repo: r.clone(), rev: "", path: "src/z.rs", names: [], part: 0 }.run()
+    }
+    let file_reqs = std.sync.Channel.into_vec(move seen_file)
+    assert file_reqs.len() == 1 && file_reqs[0].contains("top:history(first:1,path:\"src/z.rs\")")
+    assert file_ans is .Ok(.Latest { newest: .Some(c), all: 5, each }) && c.sha == "abc123" && each.len() == 0
+
+    let seen_entries = std.sync.Channel.new<str>(4)
+    let entries_payload = "{\"data\":{\"repository\":{\"object\":{\"f0\":{\"nodes\":[{\"oid\":\"111aaa\",\"messageHeadline\":\"Touch z\",\"messageBody\":\"\",\"committedDate\":\"2026-01-02T03:04:05Z\",\"author\":{\"name\":\"Mona\",\"avatarUrl\":\"\",\"user\":{\"login\":\"mona\",\"avatarUrl\":\"\"}}}]}}}}}"
+    let entries_ans = provide { MockGitHub(seen_entries, entries_payload) } {
+        try patch.Query.Latest { repo: r, rev: "", path: "src", names: ["z.rs"], part: 0 }.run()
+    }
+    let entries_reqs = std.sync.Channel.into_vec(move seen_entries)
+    assert entries_reqs.len() == 1 && !entries_reqs[0].contains("top:history") && entries_reqs[0].contains("f0:history")
+    assert entries_ans is .Ok(.Latest { newest: .None, all: 0, each }) && each.len() == 1 && each[0] is .Some(c) && c.sha == "111aaa"
+}
+
+test "Run, RunJobs, and RunArtifacts execute as independent REST queries" {
+    let r = patch.RepoId { owner: "a", name: "b" }
+    let seen1 = std.sync.Channel.new<str>(4)
+    let run_ans = provide { MockGitHub(seen1, "{\"id\":8,\"run_number\":3,\"run_attempt\":1,\"display_title\":\"CI\",\"name\":\"CI\",\"workflow_id\":5,\"path\":\".github/workflows/ci.yml\",\"event\":\"push\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_branch\":\"main\",\"head_sha\":\"abc\",\"actor\":{\"login\":\"mona\",\"avatar_url\":\"\"},\"pull_requests\":[{\"number\":12}]}") } {
+        try patch.Query.Run { repo: r.clone(), id: 8 }.run()
+    }
+    assert std.sync.Channel.into_vec(move seen1) == ["GET repos/a/b/actions/runs/8"]
+    assert run_ans is .Ok(.Run { run }) && run.id == 8 && run.pull == 12 && run.check == .Passed
+
+    let seen2 = std.sync.Channel.new<str>(4)
+    let jobs_ans = provide { MockGitHub(seen2, "{\"jobs\":[{\"id\":9,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\",\"steps\":[],\"runner_name\":\"ubuntu\"}]}") } {
+        try patch.Query.RunJobs { repo: r.clone(), id: 8 }.run()
+    }
+    assert std.sync.Channel.into_vec(move seen2) == ["GET repos/a/b/actions/runs/8/jobs?per_page=100&page=1"]
+    assert jobs_ans is .Ok(.RunJobs { jobs }) && jobs.len() == 1 && jobs[0].id == 9 && jobs[0].name == "build"
+
+    let seen3 = std.sync.Channel.new<str>(4)
+    let art_ans = provide { MockGitHub(seen3, "{\"artifacts\":[{\"name\":\"bin\",\"size_in_bytes\":1024,\"expired\":false}]}") } {
+        try patch.Query.RunArtifacts { repo: r, id: 8 }.run()
+    }
+    assert std.sync.Channel.into_vec(move seen3) == ["GET repos/a/b/actions/runs/8/artifacts?per_page=100"]
+    assert art_ans is .Ok(.RunArtifacts { artifacts }) && artifacts.len() == 1 && artifacts[0].name == "bin" && artifacts[0].size == 1024
+}
+
+test "Page.live returns split Run and RunJobs queries" {
+    let r = patch.RepoId { owner: "a", name: "b" }
+    assert [q.key() for q in patch.Page.Run { repo: r.clone(), id: 8, job: 0 }.live()] == ["run a/b 8", "run-jobs a/b 8", "run-artifacts a/b 8"]
+    assert [q.key() for q in patch.Page.Run { repo: r.clone(), id: 8, job: 9 }.live()] == ["run a/b 8", "run-jobs a/b 8"]
+    assert [q.key() for q in patch.Page.Actions { repo: r.clone(), workflow: 2, page: 1 }.live()] == ["runs1 a/b 2"]
+    assert [q.key() for q in patch.Page.Thread { repo: r.clone(), number: 7, tab: .Checks }.live()] == ["checks a/b 7"]
+    assert patch.Page.Code { repo: r, rev: "", path: "" }.live().len() == 0
 }

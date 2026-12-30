@@ -214,7 +214,7 @@ priv fn read_thread(v: std.json.Value) -> Thread {
         milestone: text(v, "milestone.title"), milestone_done: whole(v, "milestone.progressPercentage"),
         participants: each(v, "participants.nodes") { a => read_actor(a, "") }, participant_count: count(v, "participants.totalCount"),
         comments: count(v, "comments.totalCount"),
-        linked: each(v, "linked.nodes") { l => Linked { number: count(l, "number"), title: text(l, "title"), state: read_ticket_state(l), is_pull: !is_pull } },
+        linked: each(v, "linked.nodes") { l => Linked { number: count(l, "number"), title: text(l, "title"), state: read_ticket_state(l), is_pull: !is_pull, repo: text(l, "repository.nameWithOwner") } },
         pull: if is_pull { Option.Some(read_pull(v)) } else { .None },
         events: read_events(v), more: next_events(v),
     }

@@ -38,6 +38,8 @@ pub enum Query {
     /// `workflow` 0 means all of them.
     Runs { repo: RepoId, workflow: u64, page: u64 }
     Run { repo: RepoId, id: u64 }
+    RunJobs { repo: RepoId, id: u64 }
+    RunArtifacts { repo: RepoId, id: u64 }
     Annotations { repo: RepoId, job: u64, name: str }
     Log { repo: RepoId, job: u64 }
     /// An avatar, or an image in a document.
@@ -50,7 +52,7 @@ pub enum Answer {
     Repo { info: RepoInfo }
     People { people: Vec<Actor>, total: u64 }
     Refs { branches: Vec<str>, tags: Vec<str> }
-    Dir { entries: Vec<TreeEntry> }
+    Dir { entries: Vec<TreeEntry>, newest: Option<Commit>, all: u64 }
     /// `all` counts the commits up to here; `each` is parallel to the names asked for.
     Latest { newest: Option<Commit>, all: u64, each: Vec<Option<Commit>> }
     Paths { paths: Vec<str>, is_cut: bool }
@@ -68,7 +70,9 @@ pub enum Answer {
     Checks { checks: Vec<CheckRun> }
     Workflows { workflows: Vec<Workflow> }
     Runs { runs: Vec<Run>, total: u64 }
-    Run { detail: RunDetail }
+    Run { run: Run }
+    RunJobs { jobs: Vec<Job> }
+    RunArtifacts { artifacts: Vec<Artifact> }
     Annotations { notes: Vec<Annotation> }
     Log { lines: Vec<LogLine> }
     Picture { bytes: Vec<u8> }
@@ -103,6 +107,8 @@ pub fn Query.key(q: Query) -> str {
         .Workflows { repo } => "workflows ${repo.slug()}"
         .Runs { repo, workflow, page } => "runs$page ${repo.slug()} $workflow"
         .Run { repo, id } => "run ${repo.slug()} $id"
+        .RunJobs { repo, id } => "run-jobs ${repo.slug()} $id"
+        .RunArtifacts { repo, id } => "run-artifacts ${repo.slug()} $id"
         .Annotations { repo, job, .. } => "annotations ${repo.slug()} $job"
         .Log { repo, job } => "log ${repo.slug()} $job"
         .Picture { url } => "picture $url"
@@ -123,9 +129,11 @@ pub fn Query.stale_time_ms(q: Query) -> u64 {
 /// The most requests that asking a question ahead of time comes to.
 pub fn Query.prefetch_cost(q: Query) -> u64 {
     match q {
-        // The run, up to 5 pages of its jobs, and what it made.
-        .Run { .. } => 7
+        // Up to 5 pages of a run's jobs.
+        .RunJobs { .. } => 5
         .PullCommits { .. } => 3
+        .ReviewThreads { .. } => 3
+        .Contributors { .. } => 2
         _ => 1
     }
 }
@@ -253,19 +261,26 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             }
         }
         .Dir { repo, rev, path } => {
+            let first = if path.is_empty() { "" } else { ",path:${quoted(path)}" }
+            let query = "query($$o:String!,$$n:String!,$$e:String!,$$r:String!){repository(owner:$$o,name:$$n){tree:object(expression:$$e){...on Tree{entries{name path type mode object{...on Blob{byteSize}}}}} head:object(expression:$$r){...on Commit{top:history(first:1$first){totalCount nodes{...C statusCheckRollup{state}}}}}}} $COMMIT"
             let r: Request = .Graph {
-                query: DIR,
-                vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", "${head_or(rev)}:$path")],
+                query,
+                vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", "${head_or(rev)}:$path"), ("r", head_or(rev))],
             }
             let v = ask(r)?
-            if !has(v, "data.repository.object.entries") { fail .NotFound }
-            let entries = each(v, "data.repository.object.entries") { e => read_entry(e) }
+            if !has(v, "data.repository.tree.entries") { fail .NotFound }
+            let entries = each(v, "data.repository.tree.entries") { e => read_entry(e) }
             sort_entries(mut entries)
-            .Dir { entries }
+            let newest: Option<Commit> = .None
+            for one in move each(v, "data.repository.head.top.nodes", { x => read_commit(x) }) { newest = .Some(one) }
+            .Dir { entries, newest, all: count(v, "data.repository.head.top.totalCount") }
         }
         .Latest { repo, rev, path, names, part } => {
-            let first = if path.is_empty() { "" } else { ",path:${quoted(path)}" }
-            let query = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Commit{top:history(first:1$first){totalCount nodes{...C statusCheckRollup{state}}}"
+            let query = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Commit{"
+            if names.is_empty() {
+                let first = if path.is_empty() { "" } else { ",path:${quoted(path)}" }
+                query.push("top:history(first:1$first){totalCount nodes{...C statusCheckRollup{state}}}")
+            }
             for i in 0..names.len() {
                 let full = if path.is_empty() { names[i].clone() } else { "$path/${names[i]}" }
                 query.push(" f$i:history(first:1,path:${quoted(full)}){nodes{...C}}")
@@ -274,7 +289,9 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
             let v = ask(.Graph { query, vars: [("o", repo.owner.clone()), ("n", repo.name.clone()), ("e", head_or(rev))] })?
             let .Some(c) = at(v, "data.repository.object") else { fail .NotFound }
             let newest: Option<Commit> = .None
-            for one in move each(c, "top.nodes", { x => read_commit(x) }) { newest = .Some(one) }
+            if names.is_empty() {
+                for one in move each(c, "top.nodes", { x => read_commit(x) }) { newest = .Some(one) }
+            }
             let found: Vec<Option<Commit>> = []
             for i in 0..names.len() {
                 let mine: Option<Commit> = .None
@@ -282,7 +299,7 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
                 found.push(mine)
             }
             let _ = part
-            .Latest { newest, all: count(c, "top.totalCount"), each: found }
+            .Latest { newest, all: if names.is_empty() { count(c, "top.totalCount") } else { 0 }, each: found }
         }
         .Paths { repo, rev } => {
             let v = ask(rest("repos/${repo.slug()}/git/trees/${encoded(head_or(rev))}?recursive=1"))?
@@ -392,6 +409,9 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
         }
         .Run { repo, id } => {
             let v = ask(rest("repos/${repo.slug()}/actions/runs/$id"))?
+            .Run { run: read_run(v) }
+        }
+        .RunJobs { repo, id } => {
             let jobs: Vec<Job> = []
             for page in 1..=5 {
                 let j = ask(rest("repos/${repo.slug()}/actions/runs/$id/jobs?per_page=100&page=$page"))?
@@ -400,12 +420,12 @@ pub fn Query.run(q: Query) -> Answer needs { GitHub } fails { ApiError } {
                 for one in move some { jobs.push(move one) }
                 if !full { break }
             }
+            .RunJobs { jobs }
+        }
+        .RunArtifacts { repo, id } => {
             let a = ask(rest("repos/${repo.slug()}/actions/runs/$id/artifacts?per_page=100"))?
-            .Run {
-                detail: RunDetail {
-                    run: read_run(v), jobs,
-                    artifacts: each(a, "artifacts") { x => Artifact { name: text(x, "name"), size: count(x, "size_in_bytes"), expired: flag(x, "expired") } },
-                },
+            .RunArtifacts {
+                artifacts: each(a, "artifacts") { x => Artifact { name: text(x, "name"), size: count(x, "size_in_bytes"), expired: flag(x, "expired") } },
             }
         }
         .Annotations { repo, job, name } => {
@@ -506,7 +526,6 @@ priv const FIND_REPOS: str = "query($$q:String!){search(query:$$q,type:REPOSITOR
 priv const REPO: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){name owner{login avatarUrl(size:80)} description homepageUrl isPrivate isArchived isFork isTemplate stargazerCount forkCount parent{nameWithOwner} watchers{totalCount} issues(states:OPEN){totalCount} pullRequests(states:OPEN){totalCount} licenseInfo{name spdxId} defaultBranchRef{name} repositoryTopics(first:20){nodes{topic{name}}} languages(first:20,orderBy:{field:SIZE,direction:DESC}){totalSize edges{size node{name color}}} releases{totalCount} latestRelease{name tagName publishedAt} branches:refs(refPrefix:\"refs/heads/\"){totalCount} tags:refs(refPrefix:\"refs/tags/\"){totalCount} packages{totalCount} deployments{totalCount} codeOfConduct{name} securityPolicyUrl contributingGuidelines{url} viewerHasStarred viewerSubscription}}"
 priv const ISSUE_META: str = "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){hasIssuesEnabled viewerPermission labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color description}} assignableUsers(first:100){nodes{login avatarUrl(size:80)}}}}"
 priv const REFS: str = "query($$o:String!,$$n:String!,$$q:String!){repository(owner:$$o,name:$$n){branches:refs(refPrefix:\"refs/heads/\",query:$$q,first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}} tags:refs(refPrefix:\"refs/tags/\",query:$$q,first:100,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name}}}}"
-priv const DIR: str = "query($$o:String!,$$n:String!,$$e:String!){repository(owner:$$o,name:$$n){object(expression:$$e){...on Tree{entries{name path type mode object{...on Blob{byteSize}}}}}}}"
 
 priv fn tickets_query(page: u64) -> str {
     "query($$q:String!,$$a:String!,$$b:String!){found:search(query:$$q,type:ISSUE,first:$TICKETS_PER_PAGE${page_cursor(page)}){issueCount nodes{__typename ...on Issue{number title state stateReason author{...A} createdAt closedAt labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closedByPullRequestsReferences(first:1){totalCount}} ...on PullRequest{number title state isDraft author{...A} createdAt closedAt mergedAt reviewDecision labels(first:12){nodes{name color}} assignees(first:4){nodes{login avatarUrl(size:80)}} comments{totalCount} milestone{title} closingIssuesReferences(first:1){totalCount} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}} open:search(query:$$a,type:ISSUE,first:0){issueCount} closed:search(query:$$b,type:ISSUE,first:0){issueCount}} $ACTOR"
@@ -523,9 +542,9 @@ priv fn thread_query(number: u64, after: str) -> str {
     let shared = if after.is_empty() {
         "number title state author{...A} authorAssociation createdAt bodyHTML reactionGroups{content reactors{totalCount}} labels(first:30){nodes{name color}} assignees(first:20){nodes{login avatarUrl(size:80)}} milestone{title progressPercentage} participants(first:30){totalCount nodes{login avatarUrl(size:80)}} comments{totalCount}"
     } else { "number" }
-    let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft}}" } else { "" }
+    let issue = if after.is_empty() { "stateReason linked:closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{number title state isDraft repository{nameWithOwner}}}" } else { "" }
     let pull = if after.is_empty() {
-        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{login} reviewDecision mergeable linked:closingIssuesReferences(first:10){nodes{number title state stateReason}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+        "isDraft headRefName baseRefName headRepositoryOwner{login} additions deletions changedFiles commits{totalCount} mergedAt mergedBy{login} reviewDecision mergeable linked:closingIssuesReferences(first:10){nodes{number title state stateReason repository{nameWithOwner}}} reviewRequests(first:20){nodes{requestedReviewer{...on User{login avatarUrl(size:80)} ...on Team{name avatarUrl(size:80)}}}} latestReviews(first:20){nodes{author{...A} state}} last:commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
     } else { "" }
     "query($$o:String!,$$n:String!){repository(owner:$$o,name:$$n){issueOrPullRequest(number:$number){__typename ...on Issue{$shared $issue events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS}}} ...on PullRequest{$shared $pull events:timelineItems(first:100$start,itemTypes:[$EVENT_TYPES,$PULL_EVENT_TYPES]){pageInfo{hasNextPage endCursor} nodes{__typename $EVENT_FIELDS$PULL_EVENT_FIELDS}}}}}} $ACTOR $COMMIT"
 }

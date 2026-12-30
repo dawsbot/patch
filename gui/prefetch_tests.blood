@@ -347,8 +347,8 @@ test "more pages than the queue holds go out bit by bit, and never beside what t
         ticks += 1
         assert ticks < 100
     }
-    // A repository's page asks three things, so the visit's requests are used up by ten of them.
-    assert seen.len() == patch_gui.MAX_BULK_COST && seen.contains("readme a/r9 :")
+    // A repository's page asks four queries costing 5 requests (Contributors costs 2), so six repos (24 queries, cost 30) fit inside MAX_BULK_COST (30).
+    assert seen.len() == 24 && seen.contains("contributors a/r5") && !seen.contains("repo a/r6")
     assert d.a.store.prefetch_flying == 0 && d.a.chores.len() == 0
 }
 
@@ -359,16 +359,15 @@ test "clicking a link that is being loaded doesn't ask again, and shows the answ
     d.a.now_ms += patch_gui.HOVER_INTENT_MS
     d.a.look_ahead(d.frame, d.w)
     let ahead = [q.key() for q in d.a.store.take_prefetch_jobs(d.a.now_ms)]
-    assert ahead == ["repo a/r2", "dir a/r2 :"] && d.a.store.flying == 0
+    assert ahead == ["repo a/r2", "dir a/r2 :", "readme a/r2 :", "contributors a/r2"] && d.a.store.flying == 0
     // Nothing on screen says so.
     d.show()
     assert d.w.rect_of(ui.key("root").child("top").child("loading")) is .None
 
     d.a.act(.Go { page: code(2) })
     let asked = [q.key() for q in d.a.store.take_jobs()]
-    for key in ahead { assert !asked.contains(key) }
-    assert asked.contains("readme a/r2 :") && d.a.store.prefetch_flying == 0
-    d.a.land(patch.Landed { key: "dir a/r2 :", result: .Ok(.Dir { entries: [patch.TreeEntry { name: "x", path: "x", kind: .File, size: 1 }] }) })
+    assert asked.len() == 0 && d.a.store.prefetch_flying == 0 && d.a.store.flying == 4
+    d.a.land(patch.Landed { key: "dir a/r2 :", result: .Ok(.Dir { entries: [patch.TreeEntry { name: "x", path: "x", kind: .File, size: 1 }], newest: .None, all: 0 }) })
     // The page went on from the answer: it asks for the latest commit of what is in the folder.
     assert d.a.store.dir(repo(2), "", "") is .Some(_)
     let more = d.a.store.take_jobs()
@@ -577,14 +576,15 @@ test "links under an open menu aren't on screen" {
 test "after a pause, what is still on screen is loaded, and what came through isn't again" {
     for mode in [patch_gui.PrefetchMode.Viewport, .Render] {
         let d = desk(mode, 1280.0)
-        assert d.send(0) == ["repo a/r0", "dir a/r0 :"]
-        d.a.land(patch.Landed { key: "repo a/r0", result: .Ok(repos(0)) })
-        d.a.land(patch.Landed { key: "dir a/r0 :", result: .Ok(repos(0)) })
-        assert d.send(0) == ["readme a/r0 :", "repo a/r1"]
-        d.a.land(patch.Landed { key: "readme a/r0 :", result: .Ok(repos(0)) })
+        assert d.send(0) == ["repo a/r0", "dir a/r0 :", "readme a/r0 :", "contributors a/r0", "repo a/r1", "dir a/r1 :"]
+        for key in ["repo a/r0", "dir a/r0 :", "readme a/r0 :", "contributors a/r0"] {
+            d.a.land(patch.Landed { key: key.clone(), result: .Ok(repos(0)) })
+        }
         d.a.land(patch.Landed { key: "repo a/r1", result: .Err(.RateLimited) })
+        d.a.land(patch.Landed { key: "dir a/r1 :", result: .Err(.RateLimited) })
         for _ in 0..3 { assert d.send(1_000).len() == 0 && !d.a.prefetcher.is_counting() }
-        assert d.send(patch.PREFETCH_BACKOFF_MS - 3_000) == ["repo a/r1", "dir a/r1 :"]
+        let after = d.send(patch.PREFETCH_BACKOFF_MS - 3_000)
+        assert after.slice(0, 4) == ["repo a/r1", "dir a/r1 :", "readme a/r1 :", "contributors a/r1"]
         assert d.a.prefetcher.spent() <= patch_gui.MAX_BULK_COST
     }
 }
@@ -593,11 +593,11 @@ test "a link that is pointed at through a pause is loaded after it" {
     let d = desk(.Hover, 1280.0)
     d.point(d.rect(code(1)))
     assert d.send(0).len() == 0
-    assert d.send(patch_gui.HOVER_INTENT_MS) == ["repo a/r1", "dir a/r1 :"]
-    d.a.land(patch.Landed { key: "repo a/r1", result: .Err(.RateLimited) })
-    d.a.land(patch.Landed { key: "dir a/r1 :", result: .Err(.RateLimited) })
+    let first = d.send(patch_gui.HOVER_INTENT_MS)
+    assert first == ["repo a/r1", "dir a/r1 :", "readme a/r1 :", "contributors a/r1"]
+    for key in first { d.a.land(patch.Landed { key: key.clone(), result: .Err(.RateLimited) }) }
     assert d.send(100).len() == 0
-    assert d.send(patch.PREFETCH_BACKOFF_MS) == ["repo a/r1", "dir a/r1 :"]
+    assert d.send(patch.PREFETCH_BACKOFF_MS) == ["repo a/r1", "dir a/r1 :", "readme a/r1 :", "contributors a/r1"]
 
     // One that is reached during the pause doesn't keep the window awake, and isn't lost.
     let d = desk(.Hover, 1280.0)
@@ -605,7 +605,7 @@ test "a link that is pointed at through a pause is loaded after it" {
     d.point(d.rect(code(2)))
     for _ in 0..3 { assert d.send(200).len() == 0 && !d.a.prefetcher.is_counting() }
     assert d.send(patch.PREFETCH_BACKOFF_MS).len() == 0 && d.a.prefetcher.is_counting()
-    assert d.send(patch_gui.HOVER_INTENT_MS) == ["repo a/r2", "dir a/r2 :"]
+    assert d.send(patch_gui.HOVER_INTENT_MS) == ["repo a/r2", "dir a/r2 :", "readme a/r2 :", "contributors a/r2"]
 }
 
 test "a limit that writing an issue runs into stops prefetching" {

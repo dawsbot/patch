@@ -365,10 +365,11 @@ priv fn thread_side(l: Look, repo: patch.RepoId, t: patch.Thread, mut v: ui.View
     side_part(mut v, l, "Development", true) { mut v =>
         if t.linked.len() == 0 { say(mut v, if t.pull is .Some(_) { "No linked issues" } else { "No linked pull requests" }, regular(12.0), l.muted) }
         for x in t.linked {
-            v.row("d${x.number}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.row("d${x.repo}#${x.number}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 let (sign, ink) = ticket_sign(l, x.state, x.is_pull)
                 icon(mut v, sign, 16.0, ink)
-                link(mut v, "t", "${x.title} #${x.number}", regular(12.0), l.fg, l.accent, .Fill, .Page { page: .Thread { repo: repo.clone(), number: x.number, tab: .Talk } })
+                let target_repo = if !x.repo.is_empty() { patch.RepoId.parse(x.repo) ?? repo.clone() } else { repo.clone() }
+                link(mut v, "t", "${x.title} #${x.number}", regular(12.0), l.fg, l.accent, .Fill, .Page { page: .Thread { repo: target_repo, number: x.number, tab: .Talk } })
             }
         }
     }

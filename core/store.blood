@@ -35,7 +35,7 @@ pub const PREFETCH_FAIL_MS: u64 = 30_000
 /// How long all prefetching stops once GitHub, or the lack of a sign-in, turned one down.
 pub const PREFETCH_BACKOFF_MS: u64 = 60_000
 
-pub const MAX_PREFETCH_INFLIGHT: u64 = 2
+pub const MAX_PREFETCH_INFLIGHT: u64 = 6
 pub const MAX_PREFETCH_QUEUE: u64 = 24
 
 pub struct Store {
@@ -181,11 +181,15 @@ pub fn Store.sync(mut s: Store, move qs: Vec<Query>, epoch: u64, now_ms: u64) {
     for key in dropped {
         if s.retrying.remove(key) is .Some(_) { s.say(.Network, key, "Retry dropped: the page no longer wants it") }
         if s.asked.lookup(key) is .Some(a) {
-            if !a.loading && !s.answers.contains(key) && !s.errors.contains(key) {
+            if !a.loading && !s.answers.contains(key) {
+                let _ = s.errors.remove(key)
                 let _ = s.asked.remove(key)
             } else {
                 let since: Option<u64> = if a.unused_since is .Some(t) { .Some(t) } else { .Some(now_ms) }
-                s.asked.insert(key.clone(), Asked { unused_since: since, retries: 0, ..a })
+                // A speculative job log discovered to be live must not land later as a terminal 404
+                // if the job finishes before the old request returns.
+                let stale = a.stale || (a.loading && !s.answers.contains(key) && key.starts_with("log "))
+                s.asked.insert(key.clone(), Asked { stale, unused_since: since, retries: 0, ..a })
             }
         }
     }
@@ -448,6 +452,11 @@ pub fn Store.land(mut s: Store, move l: Landed, now_ms: u64) {
             let end = if prev_retries > 0 { "gave up after ${plural(prev_retries, "retry", "retries")}" } else if why.is_transient() { "nobody waits for it, so no retry" } else { "a retry wouldn't help" }
             s.record(StoreEvent { at_ms: now_ms, kind: .Network, key: key.clone(), text: "$who failed after $took (${why.name()}): $end", is_problem: true })
             let _ = s.retrying.remove(key)
+            if !is_active && !s.answers.contains(key) {
+                let _ = s.errors.remove(key)
+                let _ = s.asked.remove(key)
+                return
+            }
             s.asked.insert(key.clone(), Asked { loading: false, used, stale: false, invalidated: false, fetched_at_ms: prev_fetched, validated_epoch, unused_since, retries: 0 })
             s.errors.insert(key, move why)
             s.make_room()
@@ -467,7 +476,8 @@ pub fn Store.tick(mut s: Store, now_ms: u64) {
     for key in drop_keys {
         let _ = s.retrying.remove(key)
         if s.asked.lookup(key) is .Some(a) {
-            if !a.loading && !s.answers.contains(key) && !s.errors.contains(key) {
+            if !a.loading && !s.answers.contains(key) {
+                let _ = s.errors.remove(key)
                 let _ = s.asked.remove(key)
             } else {
                 s.asked.insert(key.clone(), Asked { retries: 0, ..a })
@@ -619,7 +629,7 @@ pub fn Store.repo(s: Store, id: RepoId) -> Option<view RepoInfo> {
 
 pub fn Store.dir(s: Store, repo: RepoId, rev: str, path: str) -> Option<view Vec<TreeEntry>> {
     let .Some(a) = s.look(.Dir { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) else { return .None }
-    if a is .Dir { entries } { .Some(entries) } else { .None }
+    if a is .Dir { entries, .. } { .Some(entries) } else { .None }
 }
 
 pub fn Store.issue_meta(s: Store, repo: RepoId) -> Option<view IssueMeta> {
@@ -632,9 +642,79 @@ pub fn Store.thread(s: Store, repo: RepoId, number: u64) -> Option<view Thread> 
     if a is .Thread { thread } { .Some(thread) } else { .None }
 }
 
-pub fn Store.run(s: Store, repo: RepoId, id: u64) -> Option<view RunDetail> {
+pub fn Store.run(s: Store, repo: RepoId, id: u64) -> Option<view Run> {
     let .Some(a) = s.look(.Run { repo: repo.clone(), id }) else { return .None }
-    if a is .Run { detail } { .Some(detail) } else { .None }
+    if a is .Run { run } { .Some(run) } else { .None }
+}
+
+pub fn Store.run_jobs(s: Store, repo: RepoId, id: u64) -> Option<view Vec<Job>> {
+    let .Some(a) = s.look(.RunJobs { repo: repo.clone(), id }) else { return .None }
+    if a is .RunJobs { jobs } { .Some(jobs) } else { .None }
+}
+
+pub fn Store.run_artifacts(s: Store, repo: RepoId, id: u64) -> Option<view Vec<Artifact>> {
+    let .Some(a) = s.look(.RunArtifacts { repo: repo.clone(), id }) else { return .None }
+    if a is .RunArtifacts { artifacts } { .Some(artifacts) } else { .None }
+}
+
+/// Whether `key` belongs to the repository `slug` (matching the full `owner/name` token).
+priv fn key_repo_is(key: str, slug: str) -> bool {
+    let p = key.split(" ")
+    p.len() > 1 && p[1] == slug
+}
+
+/// If cached answers for `repo` already establish that `#number` is a pull request, returns its
+/// known state; returns `.None` if it is known to be an issue or unknown.
+pub fn Store.known_pull(s: Store, repo: RepoId, number: u64) -> Option<TicketState> {
+    if number == 0 { return .None }
+    if s.thread(repo, number) is .Some(t) {
+        return if t.pull is .Some(_) { .Some(t.state) } else { .None }
+    }
+    let slug = repo.slug()
+    let has_ticket = false
+    let ticket_at: u64 = 0
+    let ticket_pull: Option<TicketState> = .None
+    let has_linked = false
+    let linked_at: u64 = 0
+    let linked_pull: Option<TicketState> = .None
+    let from_run = false
+    s.answers.for_each { key, ans =>
+        if key_repo_is(key, slug) {
+            let fetched_at = if s.asked.lookup(key) is .Some(a) { a.fetched_at_ms } else { 0 }
+            match ans {
+                .Tickets { tickets, .. } => {
+                    for t in tickets {
+                        if t.number == number && (!has_ticket || fetched_at >= ticket_at) {
+                            has_ticket = true
+                            ticket_at = fetched_at
+                            ticket_pull = if t.is_pull { .Some(t.state) } else { .None }
+                        }
+                    }
+                }
+                .Thread { thread } => {
+                    for l in thread.linked {
+                        if l.number == number && (l.repo.is_empty() || l.repo == slug) && (!has_linked || fetched_at >= linked_at) {
+                            has_linked = true
+                            linked_at = fetched_at
+                            linked_pull = if l.is_pull { .Some(l.state) } else { .None }
+                        }
+                    }
+                }
+                .Run { run } => {
+                    if run.pull == number { from_run = true }
+                }
+                .Runs { runs, .. } => {
+                    for r in runs {
+                        if r.pull == number { from_run = true }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_ticket { return ticket_pull }
+    if has_linked { return linked_pull }
+    if from_run { .Some(.Open) } else { .None }
 }
 
 // The inspector: what the store is doing and why. None of it is read by anything above.
@@ -959,13 +1039,30 @@ pub fn Store.each_file(s: Store, page: Page, f: FileDiff -> () from { f }) {
 /// Whether something on the page is still running, so its answer goes stale. An answer that the page
 /// doesn't show, like one that was prefetched for another tab, isn't followed.
 pub fn Store.is_live(s: Store, p: Page) -> bool {
-    let .Some(q) = p.live() else { return false }
-    if !s.active.contains(q.key()) { return false }
-    let .Some(answer) = s.look(q) else { return false }
-    match answer {
-        .Run { detail } => detail.run.check.is_live()
-        .Runs { runs, .. } => { for r in runs { if r.check.is_live() { return true } }; false }
-        .Checks { checks } => { for c in checks { if c.check.is_live() { return true } }; false }
-        _ => false
+    for q in p.live() {
+        let key = q.key()
+        if !s.active.contains(key) || s.errors.contains(key) { continue }
+        let .Some(answer) = s.look(q) else { continue }
+        let live = match answer {
+            .Run { run } => run.check.is_live()
+            .RunJobs { jobs } => {
+                let any = false
+                for j in jobs { if j.check.is_live() { any = true; break } }
+                any
+            }
+            .Runs { runs, .. } => {
+                let any = false
+                for r in runs { if r.check.is_live() { any = true; break } }
+                any
+            }
+            .Checks { checks } => {
+                let any = false
+                for c in checks { if c.check.is_live() { any = true; break } }
+                any
+            }
+            _ => false
+        }
+        if live { return true }
     }
+    false
 }
