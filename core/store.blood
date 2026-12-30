@@ -813,6 +813,7 @@ pub fn Store.debug_refetch(mut s: Store, key: str, epoch: u64, now_ms: u64) {
 pub fn Store.debug_invalidate(mut s: Store, key: str) {
     let .Some(a) = s.asked.lookup(key) else { return }
     if a.loading || !s.answers.contains(key) { return }
+    if s.prefetch_inflight.contains(key) { let _ = s.prefetch_stale.insert(key.clone()) }
     s.asked.insert(key.clone(), Asked { invalidated: true, fetched_at_ms: 0, validated_epoch: 0, ..a })
     s.say(.Cache, key, "Invalidated from the inspector")
 }
@@ -821,6 +822,8 @@ pub fn Store.debug_invalidate(mut s: Store, key: str) {
 pub fn Store.debug_evict(mut s: Store, key: str) {
     let is_known = s.forget(key)
     if s.asked.lookup(key) is .Some(a) && a.loading {
+        let _ = s.answers.remove(key)
+        let _ = s.errors.remove(key)
         s.asked.insert(key.clone(), Asked { stale: true, ..a })
         s.say(.Cache, key, "Evicted from the inspector: its answer will be thrown away")
         return
