@@ -1,4 +1,4 @@
-/// The window: the bar on top, the repository's tabs, and the page below.
+/// The window: the bar on top, the repository's tabs, and the page below, beside the inspector.
 namespace patch_gui
 
 pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
@@ -12,14 +12,22 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
     v.key(.Left, ui.Mods { opt: true }, .Back)
     v.key(.Right, ui.Mods { opt: true }, .Forward)
     v.key(.Escape, ui.Mods {}, .Shut)
+    v.key(.Char { ch: 'd' }, ui.Mods { cmd: true, shift: true }, .ToggleDebug)
     if a.page is .NewIssue { .. } { v.key(.Enter, ui.Mods { cmd: true }, .Create) }
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         top_bar(a, l, std.os.macos(), mut v)
         if a.page.repo() is .Some(repo) { tabs(a, l, repo, mut v) } else { rule(mut v, "edge", l.border) }
-        v.scroll("page${a.visit}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let side = if a.debug_open { debug_width(v.width()) } else { 0.0 }
+        v.scroll("page${a.visit}", ui.Box { w: if a.debug_open { .Fixed(std.num.max(v.width() - side, MIN_CONTENT_W)) } else { .Fill }, h: .Fill }) { mut v =>
             v.col("in", ui.Box { w: .Fill, align: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 48.0, specified: true } }) { mut v =>
                 page(a, l, mut v)
             }
+        }
+        // It hangs up from the window's bottom edge, so what is in the window is where it always is.
+        if a.debug_open {
+            let (top, _) = top_bar_chrome(std.os.macos())
+            let tall = v.height() - top
+            v.row("dock", ui.Box { w: .Fill, h: .Fixed(0.0), align: .End, justify: .End }) { mut v => inspector_panel(a, l, side, tall, mut v) }
         }
     }
 }
@@ -57,7 +65,7 @@ pub fn top_bar_chrome(macos: bool) -> (f32, f32) { if macos { (52.0, 84.0) } els
 
 /// How wide the top bar's search field is when the bar has `room` from its first button to the
 /// window's edge. It gives way on narrow windows, so that the buttons after it stay inside.
-pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 436.0, 120.0, 300.0) }
+pub fn goto_w(room: f32) -> f32 { std.num.clamp(room - 476.0, 96.0, 300.0) }
 
 /// Moves around, takes you somewhere by name, and holds what is about the app and not the page.
 pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
@@ -98,6 +106,7 @@ pub fn top_bar(a: App, l: Look, macos: bool, mut v: ui.View<Do>) needs { Picture
         search_field(mut v, l, "goto", "Search or jump to…", a.go_words, goto_w(room - restart_w), .GoTo)
         round_button(mut v, l, "Refresh", .Sync, true, .Plain { act: .Refresh })
         round_button(mut v, l, "Open on github.com", .LinkExternal, true, .Link { to: .Web { url: page_url(a) } })
+        inspector_button(a, l, mut v)
         theme_button(a, l, mut v)
         account(a, l, mut v)
     }
@@ -283,23 +292,26 @@ priv fn tabs(a: App, l: Look, repo: patch.RepoId, mut v: ui.View<Do>) needs { Pi
         .Actions { .. } | .Run { .. } => 3
         _ => 0
     }
-    let bg = v.style(ui.Style { bg: .Some(l.inset) })
-    v.row("tabs", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
-        tab(mut v, l, "Code", .Code, 0, at == 0, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } })
-        tab(mut v, l, "Issues", .IssueOpened, issues, at == 1, .Page { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } })
-        tab(mut v, l, "Pull requests", .GitPullRequest, pulls, at == 2, .Page { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } })
-        tab(mut v, l, "Actions", .Play, 0, at == 3, .Page { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } })
+    // Beside the inspector there may only be room for the names.
+    if a.content_w() < 560.0 { issues = 0; pulls = 0 }
+    let signs = a.content_w() >= 460.0
+    let bg = v.style(ui.Style { bg: .Some(l.inset), clip_children: a.debug_open })
+    v.row("tabs", ui.Box { w: if a.debug_open { .Fixed(a.content_w()) } else { .Fill }, h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(16.0, 0.0), style: bg }) { mut v =>
+        tab(mut v, l, "Code", if signs { .Some(.Code) } else { .None }, 0, at == 0, .Page { page: .Code { repo: repo.clone(), rev: "", path: "" } })
+        tab(mut v, l, "Issues", if signs { .Some(.IssueOpened) } else { .None }, issues, at == 1, .Page { page: .Tickets { repo: repo.clone(), pulls: false, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "Pull requests", if signs { .Some(.GitPullRequest) } else { .None }, pulls, at == 2, .Page { page: .Tickets { repo: repo.clone(), pulls: true, search: patch.OPEN, page: 1 } })
+        tab(mut v, l, "Actions", if signs { .Some(.Play) } else { .None }, 0, at == 3, .Page { page: .Actions { repo: repo.clone(), workflow: 0, page: 1 } })
     }
     rule(mut v, "edge", l.border)
 }
 
 /// One tab, which is a link. The chosen one has GitHub's orange line under it.
-pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Icon, n: u64, chosen: bool, move to: Link) needs { Pictures, Targets } {
+pub fn tab(mut v: ui.View<Do>, l: Look, name: str, sign: Option<Icon>, n: u64, chosen: bool, move to: Link) needs { Pictures, Targets } {
     let line_ = v.style(ui.Style { bg: .Some(if chosen { l.tab_line } else { ui.Color.clear() }), radius: 1.0 })
     let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
     v.col(name, ui.Box { w: .Hug, h: .Fill, justify: .End }) { mut v =>
         v.row("b", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: hover }) { mut v =>
-            icon(mut v, sign, 16.0, if chosen { l.fg } else { l.muted })
+            if sign is .Some(i) { icon(mut v, i, 16.0, if chosen { l.fg } else { l.muted }) }
             say(mut v, name, if chosen { bold(14.0) } else { regular(14.0) }, l.fg)
             if n > 0 { counter(mut v, l, "n", if n >= 5000 { "${patch.short_count(n)}" } else { patch.commas(n) }) }
         }

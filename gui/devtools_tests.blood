@@ -1,0 +1,513 @@
+namespace patch_gui.devtools_tests
+
+const NOW: i64 = 1_800_000_000
+const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+layer NoPictures: patch_gui.Pictures { fn find(_url: str) -> Option<patch_gui.Picture> { .None } }
+
+fn home() -> patch.Page { .Home { search: "" } }
+fn repo(i: u64) -> patch.RepoId { patch.RepoId { owner: "a", name: "r$i" } }
+fn code(i: u64) -> patch.Page { .Code { repo: repo(i), rev: "", path: "" } }
+fn dir_key(i: u64) -> str { "dir a/r$i :" }
+
+fn repos(n: u64) -> patch.Answer {
+    .Repos { repos: [patch.RepoCard { id: repo(i), about: "", language: "", language_color: 0, stars: 0, forks: 0, is_private: false, is_fork: false, is_archived: false, pushed: NOW } for i in 0..n] }
+}
+
+/// The app with its inspector in a window that isn't there, and the part of the main loop that looks
+/// ahead and at the window.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, frame: patch_gui.Targets.Frame }
+
+fn update(mut a: patch_gui.App, move m: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.act(move m); c }
+
+/// The app at a list of 40 repositories, answered.
+fn desk(tab: patch_gui.DebugTab, w: f32) -> Desk {
+    let a = patch_gui.App.new_at(home(), true, NOW, 1_000)
+    a.w = w
+    a.h = 860.0
+    a.debug_open = true
+    a.debug.tab = tab
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(4096, w, 860.0), sh: ui.FakeShell {}, frame: patch_gui.Targets.Frame {} }
+    d.w.prefer(.Instant)
+    d.answer()
+    d.show()
+    d
+}
+
+fn Desk.answer(mut d: Desk) {
+    for _ in 0..3 {
+        for q in d.a.store.take_jobs() {
+            let x: Result<patch.Answer, patch.ApiError> = match q {
+                .Me => .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } })
+                .MyRepos => .Ok(repos(40))
+                _ => .Err(.NotFound)
+            }
+            d.a.land(patch.Landed { key: q.key(), result: move x })
+        }
+    }
+}
+
+/// Draws, and looks at what was drawn as the main loop does. Twice: the panel shows what it saw.
+fn Desk.show(mut d: Desk) {
+    for _ in 0..2 {
+        let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+        let from = d.a.page.clone()
+        let visit = d.a.visit
+        d.w.invalidate()
+        let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}) { a, mut v => provide { NoPictures, patch_gui.Targets.Noted(from, visit, notes) } { patch_gui.draw(a, mut v) } }
+        d.frame.read(notes)
+        std.sync.Channel.release(move notes)
+        d.a.debug.xray = d.frame.xray(d.w)
+    }
+}
+
+fn Desk.put(mut d: Desk, ev: ui.Input) {
+    let notes = std.sync.Channel.new<patch_gui.Targets.Note>(0)
+    let from = d.a.page.clone()
+    let visit = d.a.visit
+    d.w.input_with(mut d.a, ev, { a, mut v => provide { NoPictures, patch_gui.Targets.Noted(from, visit, notes) } { patch_gui.draw(a, mut v) } }, update)
+    d.frame.read(notes)
+    std.sync.Channel.release(move notes)
+}
+
+fn root() -> ui.Id { ui.key("root") }
+fn panel() -> ui.Id { root().child("dock").child("debug").child("panel") }
+
+/// Something in the panel, by the names it is in.
+fn at(names: Vec<str>) -> ui.Id {
+    let id = panel()
+    for n in names { id = id.child(n) }
+    id
+}
+
+fn Desk.has(d: Desk, id: ui.Id) -> bool { d.w.rect_of(id) is .Some(r) && r.w > 0.0 && r.h > 0.0 }
+
+/// Clicks the middle of something, and checks that it is a button.
+fn Desk.click(mut d: Desk, id: ui.Id) needs { std.r#test.Asserts } {
+    let r = d.w.rect_of(id) ?? NOWHERE
+    assert r.w > 0.0
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.put(.Move { x, y })
+    assert patch_gui.cursor_on(d.w) == .Default
+    d.put(.Down { x, y })
+    d.put(.Up { x, y })
+    d.show()
+}
+
+/// A filter's pill, on whichever row there is room for it.
+fn Desk.pill(d: Desk, name: str) -> ui.Id {
+    for r in 0..4 {
+        let id = at(["tools", "filter", "r$r", name.clone()])
+        if d.has(id) { return id }
+    }
+    ui.NO_KEY
+}
+
+fn Desk.texts(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.w.slab.v.decl.len() {
+        let from = d.w.slab.v.decl.text_at[i].to_u64()
+        let n = d.w.slab.v.decl.text_len[i].to_u64()
+        if n > 0 { out.push(std.text.from_utf8_lossy(d.w.slab.v.decl.bytes.slice(from, from + n))) }
+    }
+    out
+}
+
+fn Desk.says(d: Desk, words: str) -> bool { d.texts().any { t => t.contains(words) } }
+
+fn row(key: str) -> ui.Id { at(["devtools-cache", "in", key.clone()]) }
+
+/// The keys of the list, from the top.
+fn Desk.rows(d: Desk) -> Vec<str> { [x.key.clone() for x in d.a.store.inspect(d.a.now_ms) if d.has(row(x.key))] }
+
+/// A page's answers in the cache that nothing uses.
+fn Desk.cached(mut d: Desk, i: u64) {
+    d.a.store.prefetch([.Dir { repo: repo(i), rev: "", path: "" }], d.a.now_ms)
+    let _ = d.a.store.take_prefetch_jobs(d.a.now_ms)
+    d.a.land(patch.Landed { key: dir_key(i), result: .Ok(.Dir { entries: [] }) })
+}
+
+fn pane(d: Desk) -> ui.Rect { d.w.rect_of(root().child("page${d.a.visit}")) ?? NOWHERE }
+
+fn Desk.said(d: Desk, head: str) -> u64 {
+    let n: u64 = 0
+    for e in d.a.store.events() { if e.text.starts_with(head) { n += 1 } }
+    n
+}
+
+test "the page and the panel share the window without touching, at every width" {
+    for w in [patch_gui.MIN_W, 900.0, 979.0, 1280.0, 1800.0] {
+        for tab in [patch_gui.DebugTab.Cache, .Prefetch, .Events] {
+            let d = desk(tab, w)
+            let box = d.w.rect_of(root().child("dock").child("debug")) ?? NOWHERE
+            let page = pane(d)
+            let (top, _) = patch_gui.top_bar_chrome(std.os.macos())
+            assert box.w == patch_gui.debug_width(w) && box.x + box.w == w && box.y == top && box.y + box.h == 860.0
+            assert page.x == 0.0 && page.w == box.x && page.w == d.a.content_w() && page.w >= patch_gui.MIN_CONTENT_W && page.y + page.h == 860.0
+            // What is in the page is as wide as the page thinks it is.
+            assert d.w.rect_of(root().child("page0").child("in")) is .Some(r) && r.w == page.w
+            assert d.a.full() <= page.w - 48.0 && d.a.is_wide() == (page.w >= 980.0)
+            for name in ["name", "copy", "Close"] { assert d.w.rect_of(at(["head", "title", name.clone()])) is .Some(r) && r.x >= box.x && r.x + r.w <= w }
+            for name in ["refresh", "sweep", "clear"] { assert d.w.rect_of(at(["head", "board", "acts", name.clone()])) is .Some(r) && r.x >= box.x && r.x + r.w <= w }
+        }
+    }
+    assert patch_gui.debug_width(1280.0) == 420.0 && patch_gui.debug_width(900.0) == 405.0
+}
+
+test "a window without the panel is as it was" {
+    let a = patch_gui.App.new_at(home(), true, NOW, 0)
+    assert !a.debug_open && a.content_w() == 1280.0 && a.debug_w() == 0.0 && a.full() == 1216.0
+    let d = desk(.Cache, 1280.0)
+    d.a.act(.ToggleDebug)
+    d.show()
+    assert !d.has(panel()) && pane(d).w == 1280.0
+}
+
+test "the bar's button and the keyboard open and close the panel, and the page stays where it was" {
+    let d = desk(.Cache, 1280.0)
+    let button = root().child("top").child("Inspector")
+    let there = d.w.rect_of(button) ?? NOWHERE
+    let _ = d.w.eph.scroll_by(root().child("page0"), 300.0, 100_000.0, 0)
+    d.click(button)
+    assert !d.a.debug_open && !d.has(panel()) && pane(d).w == 1280.0
+    // The button doesn't move from under the pointer.
+    assert d.w.rect_of(button) == .Some(there) && d.w.scroll_of(root().child("page0")) == 300.0
+    d.click(button)
+    assert d.a.debug_open && d.has(panel()) && pane(d).w == 860.0
+    d.put(.Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true, shift: true } })
+    d.show()
+    assert !d.a.debug_open && !d.has(panel())
+    d.put(.Key { key: .Char { ch: 'd' }, mods: ui.Mods { cmd: true, shift: true } })
+    d.show()
+    assert d.a.debug_open && d.has(panel())
+    d.click(at(["head", "title", "Close"]))
+    assert !d.a.debug_open
+}
+
+test "nothing in the panel is a link, on any tab" {
+    for tab in [patch_gui.DebugTab.Cache, .Prefetch, .Events] {
+        let d = desk(tab, 1280.0)
+        let links = d.frame.links.len()
+        d.a.act(.Debug { act: .Pick { key: "my-repos" } })
+        d.show()
+        assert d.frame.links.len() == links && links == 40
+        let v = d.w.slab.v
+        let clicks: u64 = 0
+        for i in 0..v.decl.len() {
+            if v.decl.msg[i] is .None { continue }
+            // Whether it is somewhere in the panel.
+            let up = i
+            while v.decl.parent[up] != ui.NO_NODE && v.decl.id[up] != panel() { up = v.decl.parent[up].to_u64() }
+            if v.decl.id[up] != panel() { continue }
+            clicks += 1
+            for m in v.decl.marks { if m.node.to_u64() == i { assert m.input_mask != patch_gui.link_mask().bits() } }
+            for t in d.frame.links { assert t.id != v.decl.id[i] }
+        }
+        assert clicks > 12
+    }
+}
+
+test "the tabs show the cache, the links and the log" {
+    let d = desk(.Cache, 1280.0)
+    assert d.has(row("me")) && d.has(row("my-repos")) && d.says("40 repositories")
+    d.click(at(["head", "tabs", "Prefetch", "b"]))
+    assert d.a.debug.tab == .Prefetch && !d.has(row("me")) && d.says("40 linked pages") && d.says("On hover / focus")
+    d.click(at(["head", "tabs", "Events", "b"]))
+    assert d.a.debug.tab == .Events && d.says("FG answer in 0 ms: 40 repositories, new") && d.says("Visit #0: home")
+    d.click(at(["head", "tabs", "Cache", "b"]))
+    assert d.a.debug.tab == .Cache && d.has(row("me"))
+}
+
+/// Chooses a filter, and checks which queries are left.
+fn Desk.narrows(mut d: Desk, name: str, keys: str) needs { std.r#test.Asserts } {
+    d.click(d.pill(name))
+    assert d.a.debug.queries.title() == name
+    assert std.text.join(d.rows(), ", ") == keys
+    assert d.says("No query matches") == keys.is_empty()
+}
+
+test "filters narrow the list of queries" {
+    let d = desk(.Cache, 1280.0)
+    d.cached(7)
+    d.show()
+    assert std.text.join(d.rows(), ", ") == "my-repos, me, dir a/r7 :"
+    d.narrows("Active", "my-repos, me")
+    d.narrows("Inactive", "dir a/r7 :")
+    d.narrows("Prefetch", "dir a/r7 :")
+    d.narrows("Stale", "my-repos")
+    d.narrows("Loading", "")
+    d.narrows("Error", "")
+    d.narrows("All", "my-repos, me, dir a/r7 :")
+    d.a.act(.Refresh)
+    d.narrows("Loading", "my-repos, me")
+    assert d.says("FG FETCH")
+}
+
+test "words narrow the list of queries" {
+    let d = desk(.Cache, 1280.0)
+    d.cached(7)
+    d.a.act(.Type { field: .DebugFind, text: " R7" })
+    d.show()
+    assert std.text.join(d.rows(), ", ") == "dir a/r7 :"
+    d.a.act(.Submit { field: .DebugFind })
+    assert d.a.page == home()
+}
+
+/// A question that nothing uses, opened.
+fn opened() -> Desk needs { std.r#test.Asserts } {
+    let d = desk(.Cache, 1280.0)
+    d.cached(7)
+    d.show()
+    d.click(row(dir_key(7)).child("row"))
+    d
+}
+
+/// A button of an open question.
+fn act(key: str, name: str) -> ui.Id { row(key).child("card").child("acts").child(name) }
+
+fn Desk.asked(mut d: Desk) -> str { std.text.join([q.key() for q in d.a.store.take_jobs()], ", ") }
+
+test "a query opens and closes" {
+    let d = opened()
+    assert d.has(row(dir_key(7)).child("card"))
+    assert d.says("evicted in 5m 0s") && d.says("In no epoch yet (now 1)")
+    d.click(row(dir_key(7)).child("row"))
+    assert !d.has(row(dir_key(7)).child("card"))
+}
+
+test "a query is asked again from its details" {
+    let d = opened()
+    d.click(act(dir_key(7), "refetch"))
+    assert d.asked() == "dir a/r7 :" && d.a.store.flying == 1
+    assert d.says("FG FETCH")
+    // While it is out there is nothing more to ask.
+    d.click(act(dir_key(7), "refetch"))
+    assert d.asked().is_empty()
+    d.a.now_ms += 250
+    d.a.land(patch.Landed { key: dir_key(7), result: .Ok(.Dir { entries: [] }) })
+    d.show()
+    assert d.says("250 ms")
+}
+
+test "a query is invalidated and evicted from its details" {
+    let d = opened()
+    d.click(act(dir_key(7), "invalidate"))
+    assert d.says("INVALIDATED") || d.says("Invalidated")
+    // Nothing on the page uses it, so nobody asks.
+    assert d.asked().is_empty() && d.a.store.holds(dir_key(7))
+    d.click(act(dir_key(7), "evict"))
+    assert !d.a.store.holds(dir_key(7)) && !d.has(row(dir_key(7)))
+}
+
+test "what the page uses is asked again once it is evicted, and nothing laid out from it stays" {
+    let d = desk(.Cache, 1280.0)
+    d.a.laid.insert("page", patch_gui.Laid { w: 1.0, h: 1.0, marks: [], has_images: false })
+    d.click(row("my-repos").child("row"))
+    d.click(act("my-repos", "evict"))
+    assert d.asked() == "my-repos" && !d.a.laid.contains("page")
+}
+
+test "the dashboard's buttons refresh, sweep and clear" {
+    let d = desk(.Cache, 1280.0)
+    d.cached(7)
+    d.show()
+    let acts = at(["head", "board", "acts"])
+    d.click(acts.child("sweep"))
+    assert d.rows() == ["my-repos", "me"]
+    d.click(acts.child("refresh"))
+    assert d.a.visit_epoch == 2 && d.a.store.take_jobs().len() == 2
+    d.a.land(patch.Landed { key: "me", result: .Ok(.Me { me: patch.Actor { login: "mona", avatar: "" } }) })
+    d.a.land(patch.Landed { key: "my-repos", result: .Ok(repos(40)) })
+    d.show()
+    d.click(acts.child("clear"))
+    assert d.a.store.stats(d.a.now_ms).cached == 0 && d.a.store.take_jobs().len() == 2
+}
+
+test "the panel chooses what is prefetched, as the account's menu does" {
+    let d = desk(.Prefetch, 1280.0)
+    let modes: Vec<(str, patch_gui.PrefetchMode)> = [("None", .None), ("View", .Viewport), ("Render", .Render), ("Hover", .Hover)]
+    for (name, mode) in modes {
+        d.click(at(["head", "board", "modes", name.clone()]))
+        assert d.a.prefetch_mode == mode && d.a.chores.len() == 1 && d.a.chores[0] is .KeepPrefetch { mode: kept } && kept == mode
+        d.a.chores.clear()
+        assert d.says(mode.title())
+    }
+}
+
+/// What the panel says of the link to a page.
+fn Desk.status(d: Desk, page: patch.Page) -> str {
+    for f in d.a.debug.xray.links { if f.page == page { return d.a.inspect_target(f).status } }
+    "no such link"
+}
+
+fn Desk.ahead(mut d: Desk, ms: u64) -> Vec<str> {
+    d.a.now_ms += ms
+    d.a.look_ahead(d.frame, d.w)
+    let out = [q.key() for q in d.a.store.take_prefetch_jobs(d.a.now_ms)]
+    d.show()
+    out
+}
+
+test "one link is prefetched from the panel, whatever the mode" {
+    let d = desk(.Prefetch, 1280.0)
+    d.a.act(.SetPrefetch { mode: .None })
+    d.show()
+    assert d.status(code(0)) == "Prefetch is off"
+    let id = at(["devtools-prefetch", "in"]).child("link").index(0).child("load")
+    d.click(id)
+    assert d.status(code(0)) == "Queued" && d.said("Prefetch from the inspector: a/r0") == 1 && d.a.visit == 0
+    assert d.ahead(0) == ["repo a/r0", "dir a/r0 :"] && d.status(code(0)) == "Prefetching"
+}
+
+/// Points at the first link.
+fn Desk.point(mut d: Desk) {
+    let r = d.w.rect_of(d.frame.links[0].id) ?? NOWHERE
+    d.put(.Move { x: r.x + 4.0, y: r.y + r.h / 2.0 })
+}
+
+test "a link that is pointed at says how far along it is" {
+    let d = desk(.Prefetch, 1280.0)
+    assert d.status(code(0)) == "Ready" && d.status(code(39)) == "Off-screen"
+    d.point()
+    assert d.ahead(0).len() == 0 && d.a.debug.xray.pointer.page == .Some(code(0))
+    d.a.now_ms += 80
+    d.show()
+    assert d.a.prefetcher.pointer_dwell(d.a.now_ms) == .Some(patch_gui.Dwell { ms: 80, is_done: false })
+    assert d.says("80 / 120 ms")
+    assert d.ahead(40).len() == 2 && d.status(code(0)) == "Prefetching"
+    assert d.says("Fired ✓") && d.said("Pointer rested 120 ms on a/r0: intent fired") == 1
+}
+
+test "a link that was prefetched says how long that counts" {
+    let d = desk(.Prefetch, 1280.0)
+    for i in 0..3 {
+        d.a.store.prefetch(code(0).prefetch_wants(d.a.store), d.a.now_ms)
+        for q in d.a.store.take_prefetch_jobs(d.a.now_ms) { d.a.land(patch.Landed { key: q.key(), result: .Ok(repos(i)) }) }
+    }
+    assert d.status(code(0)) == "Cached (PF fresh, 30s)"
+    d.a.now_ms += 6_000
+    assert d.status(code(0)) == "Cached (PF fresh, 24s)"
+}
+
+test "a link that failed says when it is tried again, and a pause comes first" {
+    let d = desk(.Prefetch, 1280.0)
+    d.a.store.prefetch(code(1).prefetch_wants(d.a.store), d.a.now_ms)
+    for q in d.a.store.take_prefetch_jobs(d.a.now_ms) { d.a.land(patch.Landed { key: q.key(), result: .Err(.NotFound) }) }
+    d.a.store.clear_prefetch_queue()
+    d.a.now_ms += 12_000
+    assert d.status(code(1)) == "Failed cooldown (18s)"
+    d.a.store.note_global_error(.RateLimited, d.a.now_ms)
+    d.a.now_ms += 15_000
+    d.show()
+    assert d.status(code(1)) == "Paused (45s)" && d.has(at(["head", "board", "paused"]))
+    assert d.says("Prefetch paused for 45s (rate limit / auth)")
+}
+
+test "links beyond a visit's budget say so" {
+    let d = desk(.Prefetch, 1280.0)
+    d.a.act(.SetPrefetch { mode: .Render })
+    for _ in 0..60 {
+        for key in d.ahead(0) { d.a.land(patch.Landed { key: key.clone(), result: .Ok(repos(0)) }) }
+    }
+    assert d.a.prefetcher.spent() == patch_gui.MAX_BULK_COST && d.status(code(0)).starts_with("Cached") && d.status(code(15)) == "Over budget (30/30)"
+    d.a.now_ms += patch.PREFETCH_FRESH_MS
+    assert d.status(code(0)) == "Done this visit" && d.said("Skipped 10 pages: over this visit's budget (30/30 requests)") == 1 && d.said("Page drawn: 20 more pages") == 1
+}
+
+test "the log stays still while nothing happens" {
+    for mode in [patch_gui.PrefetchMode.None, .Hover, .Viewport, .Render] {
+        let d = desk(.Events, 1280.0)
+        d.a.act(.SetPrefetch { mode })
+        d.a.store.flying += 1
+        let _ = d.ahead(0)
+        let (n, epoch) = (d.a.store.log_len(), d.a.visit_epoch)
+        for _ in 0..40 { d.a.act(.Tick); let _ = d.ahead(250) }
+        assert d.a.store.log_len() == n && d.a.visit_epoch == epoch && d.a.store.take_jobs().len() == 0
+    }
+}
+
+test "the log tells of scrolling, menus, visits and focus once each" {
+    let d = desk(.Events, 1280.0)
+    d.a.act(.SetPrefetch { mode: .Viewport })
+    let _ = d.ahead(0)
+    d.a.scrolled = 300.0
+    let _ = d.ahead(0)
+    assert d.a.prefetcher.settling_ms(d.a.now_ms + 60) == .Some(60)
+    let _ = d.ahead(patch_gui.SCROLL_SETTLE_MS)
+    assert d.said("Scroll settled") == 1 && d.a.prefetcher.settling_ms(d.a.now_ms) is .None
+    d.a.act(.Pop { menu: .App })
+    for _ in 0..3 { let _ = d.ahead(40) }
+    assert d.said("A menu opened") == 1
+    d.a.act(.Shut)
+    d.a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+    d.a.act(.Window { w: 1280.0, h: 860.0, focused: false })
+    d.a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+    d.a.act(.Window { w: 1280.0, h: 860.0, focused: false })
+    d.a.act(.Window { w: 1280.0, h: 860.0, focused: true })
+    assert d.said("Window lost focus") == 2 && d.said("Window has focus for the first time") == 1 && d.said("Window has focus again: stale") == 1 && d.said("Window has focus again within") == 1
+    d.a.act(.Go { page: code(3) })
+    assert d.said("Visit #1: a/r3 (epoch 3)") == 1
+}
+
+test "the log is filtered, copied and cleared" {
+    let d = desk(.Events, 1280.0)
+    d.cached(7)
+    d.show()
+    d.click(d.pill("Nav"))
+    assert d.says("Visit #0: home") && !d.says("Miss: nothing cached")
+    // A prefetch's requests are the network's, and prefetching all the same.
+    d.click(d.pill("Prefetch"))
+    assert d.says("PF request out") && d.says("Queued, number 1 in line") && !d.says("FG request out")
+    d.click(d.pill("Network"))
+    assert d.says("PF request out") && d.says("FG request out (first load)") && !d.says("Queued, number")
+    d.click(at(["tools", "acts", "copy"]))
+    assert d.a.chores.len() == 1 && d.a.chores[0] is .Copy { text } && text.contains("PF request out · dir a/r7") && !text.contains("## Queries") && !text.contains("Visit #0")
+    d.click(at(["tools", "acts", "wipe"]))
+    assert d.a.store.log_len() == 0 && d.says("No events")
+}
+
+test "copying the log takes everything along" {
+    let d = desk(.Cache, 1280.0)
+    d.click(at(["head", "title", "copy"]))
+    assert d.a.chores.len() == 1 && d.a.chores[0] is .Copy { text }
+        && text.contains("Page: https://github.com") && text.contains("Mode: On hover / focus") && text.contains("[FRESH 1m 0s] me · FG · 0 ms · Signed in as mona")
+        && text.contains("[Ready] a/r0 · 3 requests · visible") && text.contains("+0.0s [Nav] Visit #0: home")
+    assert d.says("Copied")
+    d.a.now_ms += 2_000
+    d.show()
+    assert d.says("Copy log")
+}
+
+test "a page is named by the end of its address" {
+    let want: Vec<(patch.Page, str)> = [
+        (home(), "home"), (.Home { search: "topic:x" }, "search topic:x"), (code(1), "a/r1"), (.Code { repo: repo(1), rev: "dev", path: "src" }, "tree/dev/src"),
+        (.File { repo: repo(1), rev: "main", path: "gui/app.blood" }, "blob/main/gui/app.blood"), (.Commits { repo: repo(1), rev: "", path: "", page: 2 }, "commits/HEAD page 2"),
+        (.Commit { repo: repo(1), sha: "0123456789" }, "commit/0123456"), (.Releases { repo: repo(1), page: 1 }, "releases"), (.Tickets { repo: repo(1), pulls: false, search: "is:open", page: 1 }, "issues is:open"),
+        (.NewIssue { repo: repo(1) }, "issues/new"), (.Thread { repo: repo(1), number: 12, tab: .Talk }, "issues/12"), (.Thread { repo: repo(1), number: 12, tab: .Files }, "pull/12/files"),
+        (.Actions { repo: repo(1), workflow: 0, page: 1 }, "actions"), (.Run { repo: repo(1), id: 55, job: 0 }, "actions/runs/55"), (.Run { repo: repo(1), id: 55, job: 6 }, "actions/runs/55/job/6"),
+    ]
+    for (page, name) in want { assert patch_gui.page_label(page, .Some(repo(1))) == name }
+    assert patch_gui.page_label(.Thread { repo: repo(1), number: 12, tab: .Talk }, .Some(repo(2))) == "a/r1/issues/12"
+}
+
+test "the inspector opens by itself, except in a picture" {
+    assert patch_gui.read_flags([], .Auto).debug && patch_gui.read_flags(["cli/cli"], .Auto).debug
+    assert !patch_gui.read_flags(["--shot", "a.png"], .Auto).debug
+    assert patch_gui.read_flags(["--shot", "a.png", "--debug"], .Auto).debug
+    let f = patch_gui.read_flags(["--shot", "a.png", "--debug-tab", "events", "--dark"], .Auto)
+    assert f.debug && f.debug_tab == .Events && f.theme == .Dark && f.shot == "a.png"
+}
+
+test "the repository's tabs keep their names on one line beside the panel" {
+    for w in [patch_gui.MIN_W, 900.0, 1280.0] {
+        let d = desk(.Cache, w)
+        d.a.act(.Go { page: code(1) })
+        d.show()
+        let end: f32 = 0.0
+        for name in ["Code", "Issues", "Pull requests", "Actions"] {
+            let r = d.w.rect_of(root().child("tabs").child(name)) ?? NOWHERE
+            assert r.w > 0.0 && r.x >= end && r.x + r.w <= d.a.content_w()
+            end = r.x + r.w
+        }
+    }
+}

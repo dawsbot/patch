@@ -49,6 +49,18 @@ pub fn ApiError.message(e: ApiError) -> str {
     }
 }
 
+/// Its kind in a word or two, for the inspector's log.
+pub fn ApiError.name(e: ApiError) -> str {
+    match e {
+        .NoCli => "no GitHub CLI"
+        .SignedOut => "signed out"
+        .NotFound => "not found"
+        .RateLimited => "rate limited"
+        .Offline => "offline"
+        .Temporary { why } | .Refused { why } => why.clone()
+    }
+}
+
 /// Whether the failure is transient and safe for read queries to retry automatically.
 pub fn ApiError.is_transient(e: ApiError) -> bool {
     match e {

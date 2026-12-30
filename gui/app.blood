@@ -52,13 +52,17 @@ pub enum Do {
     Create
     /// Leave a new issue and forget what was written.
     Discard
+    /// Open or close the inspector beside the page.
+    ToggleDebug
+    /// Do something in it.
+    Debug { act: DebugDo }
 }
 
 @derive(Copy, Eq)
 pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels }
 
 @derive(Copy, Eq)
-pub enum Field { GoTo, Ref, File, Search, Title, Pick }
+pub enum Field { GoTo, Ref, File, Search, Title, Pick, DebugFind }
 
 /// Something only the main loop can do.
 pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, CheckUpdate, Restart, Paste }
@@ -142,6 +146,9 @@ pub struct App {
     pub errand: u64
     /// The part of a new issue that gets the keyboard next, or nothing.
     pub focus: str
+    /// Whether the inspector is open beside the page, which then has less room.
+    pub debug_open: bool
+    pub debug: Debug
 }
 
 /// Long texts are drawn this far beyond the window, and again after this much scrolling.
@@ -161,9 +168,10 @@ pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) ->
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, adv: 7.2, chores: [], visit: 0, copied: "",
-        draft: Draft {}, errands: [], running: 0, errand: 0, focus: "",
+        draft: Draft {}, errands: [], running: 0, errand: 0, focus: "", debug_open: false, debug: Debug {},
     }
     a.start_draft()
+    a.store.debug_note(.Nav, "Visit #0: ${page_label(a.page, .None)}", now_ms)
     a.ask()
     a
 }
@@ -232,6 +240,7 @@ pub fn App.arrive(mut a: App) {
     a.laid.clear()
     a.rows.clear()
     a.start_draft()
+    a.store.debug_note(.Nav, "Visit #${a.visit}: ${page_label(a.page, .None)} (epoch ${a.visit_epoch})", a.now_ms)
     a.store.clear_prefetch_queue()
     a.store.sweep(a.now_ms)
     a.ask()
@@ -297,6 +306,7 @@ pub fn App.act(mut a: App, move act: Do) {
             .Search => a.search_words = text
             .Title => if !a.draft.sending { a.draft.title = text }
             .Pick => a.draft.find = text
+            .DebugFind => a.debug.find = text
         }
         .Submit { field } => a.submit(field)
         .Tags { on } => { a.tags = on; a.ref_words = ""; a.ask() }
@@ -305,12 +315,14 @@ pub fn App.act(mut a: App, move act: Do) {
             // The menu stays open, to show the choice.
             a.prefetch_mode = mode
             a.prefetcher = Prefetcher.new()
+            a.store.debug_note(.Prefetch, "Mode is now: ${mode.title()}", a.now_ms)
             a.store.clear_prefetch_queue()
             a.chores.push(.KeepPrefetch { mode })
         }
         .SystemTheme { dark } => { a.system_dark = dark; let mode = a.theme_mode; a.wear(mode) }
         .Refresh => {
             a.visit_epoch += 1
+            a.store.debug_note(.Nav, "Refresh: the whole page is asked again (epoch ${a.visit_epoch})", a.now_ms)
             a.store.refresh(a.page_wants(), a.visit_epoch, a.now_ms)
         }
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
@@ -335,6 +347,9 @@ pub fn App.act(mut a: App, move act: Do) {
         .Assign { login } => if !a.draft.sending { toggle(mut a.draft.assignees, login) }
         .Create => a.create()
         .Discard => if !a.draft.sending { a.discard() }
+        // The page gets another width, as when the window is resized.
+        .ToggleDebug => { a.debug_open = !a.debug_open; a.draft.body.settle(a.sheet(), false) }
+        .Debug { act: what } => a.inspector(move what)
     }
 }
 
@@ -358,7 +373,7 @@ priv fn App.submit(mut a: App, field: Field) {
                 a.go(.File { repo: repo.clone(), rev: rev.clone(), path: found[0].clone() })
             }
         }
-        .Ref | .Title | .Pick => {}
+        .Ref | .Title | .Pick | .DebugFind => {}
     }
 }
 
@@ -388,9 +403,11 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
     }
     let was = a.window_focused
     a.window_focused = focused
+    if was && !focused { a.store.debug_note(.Focus, "Window lost focus", a.now_ms) }
     if focused {
         if !a.has_focused {
             a.has_focused = true
+            a.store.debug_note(.Focus, "Window has focus for the first time: nothing to refetch", a.now_ms)
             return
         }
         if !was {
@@ -401,8 +418,9 @@ priv fn App.window_changed(mut a: App, w: f32, h: f32, focused: bool) {
             if cooled {
                 a.last_focus_refetch_ms = .Some(a.now_ms)
                 a.visit_epoch += 1
+                a.store.debug_note(.Focus, "Window has focus again: stale queries refetch (epoch ${a.visit_epoch})", a.now_ms)
                 a.ask()
-            }
+            } else { a.store.debug_note(.Focus, "Window has focus again within ${patch.span(FOCUS_COOLDOWN_MS)} of the last refetch: none now", a.now_ms) }
         }
     }
 }
@@ -436,10 +454,10 @@ pub fn App.show(mut a: App, url: str, move p: Picture) {
 }
 
 /// The width of a page's content: GitHub's, which stops growing at 1280.
-pub fn App.full(a: App) -> f32 { std.num.min(a.w - 48.0, 1216.0) }
+pub fn App.full(a: App) -> f32 { std.num.min(a.content_w() - 48.0, 1216.0) }
 
 /// Whether there is room for a column beside the content.
-pub fn App.is_wide(a: App) -> bool { a.w >= 980.0 }
+pub fn App.is_wide(a: App) -> bool { a.content_w() >= 980.0 }
 
 pub const SIDE: f32 = 296.0
 

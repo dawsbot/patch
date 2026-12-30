@@ -218,15 +218,15 @@ pub fn App.long_id(a: App, inner: ui.Id) -> ui.Id {
 // Widths, in one place so that measuring and drawing agree.
 
 /// A file beside its folder tree.
-pub fn App.file_w(a: App) -> f32 { if a.is_wide() { a.w - TREE - 48.0 - 16.0 } else { a.w - 48.0 } }
+pub fn App.file_w(a: App) -> f32 { if a.is_wide() { a.content_w() - TREE - 48.0 - 16.0 } else { a.content_w() - 48.0 } }
 pub const TREE: f32 = 300.0
 /// The text in a comment's box, on a timeline beside the sidebar.
 pub fn App.comment_w(a: App) -> f32 { a.main_w() - 56.0 - 34.0 }
 pub fn App.note_w(a: App) -> f32 { a.main_w() - 56.0 - 52.0 }
 pub fn App.release_w(a: App) -> f32 { if a.is_wide() { a.full() - 200.0 } else { a.full() } }
 pub fn App.diff_w(a: App) -> f32 {
-    let tree = a.w >= 1100.0 && !(a.page is .Commit { .. })
-    if tree { a.w - 48.0 - TREE - 16.0 } else if a.page is .Commit { .. } { a.full() } else { a.w - 48.0 }
+    let tree = a.content_w() >= 1100.0 && !(a.page is .Commit { .. })
+    if tree { a.content_w() - 48.0 - TREE - 16.0 } else if a.page is .Commit { .. } { a.full() } else { a.content_w() - 48.0 }
 }
 pub fn App.log_w(a: App) -> f32 { if a.is_wide() { a.full() - 256.0 - 24.0 } else { a.full() } }
 /// A conversation inside a diff.

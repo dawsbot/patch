@@ -52,6 +52,14 @@ Pages can load before you open them. The account's menu has the choice under Pre
 Prefetches wait until the open page has loaded, run two at a time, and stop for a minute when GitHub's request limit is
 used up. The last two choices make at most 30 requests a visit.
 
+## The inspector
+
+A panel beside the page shows what the cache and the prefetcher do while they do it: every query with its state and
+timers, every link of the page with the reason it is prefetched or not, and a log. It can ask a query again, invalidate
+or evict it, prefetch one link, and copy everything for a bug report. The top bar's pulse button and
+<kbd>Cmd/Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> open and close it. It is open when Patch starts, and in a `--shot`
+only with `--debug`, or with `--debug-tab cache`, `prefetch` or `events`.
+
 ## Releases and updates
 
 [apps.yml](.github/workflows/apps.yml) checks and tests every push that touches the app. On `main` it also builds

@@ -38,19 +38,23 @@ priv fn title_row(a: App, l: Look, info: patch.RepoInfo, mut v: ui.View<Do>) nee
         v.space()
         // These change things on GitHub, so for now they open there.
         let url = "https://github.com/${info.id.slug()}"
-        tally(mut v, l, "Watch", .Eye, l.muted, if info.watching { "Unwatch" } else { "Watch" }, info.watchers, .Web { url: "$url/watchers" })
-        tally(mut v, l, "Fork", .RepoForked, l.muted, "Fork", info.forks, .Web { url: "$url/fork" })
-        tally(mut v, l, "Star", if info.starred { .StarFill } else { .Star }, if info.starred { rgb(0xE3B341) } else { l.muted }, if info.starred { "Starred" } else { "Star" }, info.stars, .Web { url: "$url/stargazers" })
+        // Beside the inspector there is less room than the narrowest window has.
+        let counts = a.full() >= 590.0
+        if a.full() >= 400.0 {
+            tally(mut v, l, "Watch", .Eye, l.muted, if info.watching { "Unwatch" } else { "Watch" }, info.watchers, counts, .Web { url: "$url/watchers" })
+            tally(mut v, l, "Fork", .RepoForked, l.muted, "Fork", info.forks, counts, .Web { url: "$url/fork" })
+        }
+        tally(mut v, l, "Star", if info.starred { .StarFill } else { .Star }, if info.starred { rgb(0xE3B341) } else { l.muted }, if info.starred { "Starred" } else { "Star" }, info.stars, counts, .Web { url: "$url/stargazers" })
     }
 }
 
 /// `Star 45.3k`: a link with its count.
-priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Color, word: str, n: u64, move to: Link) needs { Pictures, Targets } {
+priv fn tally(mut v: ui.View<Do>, l: Look, key: str, sign: Icon, sign_ink: ui.Color, word: str, n: u64, counts: bool, move to: Link) needs { Pictures, Targets } {
     let st = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(l.button_hover), border: .Some(l.border), border_w: 1.0, radius: 6.0 })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         icon(mut v, sign, 16.0, sign_ink)
         say(mut v, word, medium(12.0), l.fg)
-        counter(mut v, l, "n", patch.short_count(n))
+        if counts { counter(mut v, l, "n", patch.short_count(n)) }
     }
     on_link(mut v, move to)
 }
@@ -62,17 +66,19 @@ priv fn tool_row(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.View
         ref_button(a, l, repo, if rev.is_empty() { info.branch } else { rev }, mut v)
         // The counts lose their words before the row gets too tight.
         let brief = a.main_w() < 700.0
-        count_link(mut v, l, "Branches", .GitBranch, info.branches, if brief { "" } else { "Branch" }, if brief { "" } else { "Branches" }, .Web { url: "https://github.com/${repo.slug()}/branches" })
-        count_link(mut v, l, "Tags", .Tag, info.tags, if brief { "" } else { "Tag" }, if brief { "" } else { "Tags" }, .Web { url: "https://github.com/${repo.slug()}/tags" })
+        if a.main_w() >= 590.0 {
+            count_link(mut v, l, "Branches", .GitBranch, info.branches, if brief { "" } else { "Branch" }, if brief { "" } else { "Branches" }, .Web { url: "https://github.com/${repo.slug()}/branches" })
+            count_link(mut v, l, "Tags", .Tag, info.tags, if brief { "" } else { "Tag" }, if brief { "" } else { "Tags" }, .Web { url: "https://github.com/${repo.slug()}/tags" })
+        }
         v.space()
         v.col("find", ui.Box { w: .Fixed(if a.main_w() > 760.0 { 240.0 } else { 160.0 }), h: .Fixed(32.0) }) { mut v =>
             search_field(mut v, l, "files", "Go to file", a.file_words, 0.0, .File)
             found_files(a, l, 420.0, mut v)
         }
-        v.col("clone", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
+        if a.main_w() >= 400.0 { v.col("clone", ui.Box { w: .Hug, h: .Fixed(32.0) }) { mut v =>
             button(mut v, l, "Code", .Some(.Code), "Code", .Some(.TriangleDown), .Primary, .Plain { act: .Pop { menu: .Clone } })
             if a.menu == .Clone { clone_menu(a, l, repo, mut v) }
-        }
+        } }
     }
 }
 
@@ -288,8 +294,8 @@ priv fn readme_box(a: App, l: Look, info: patch.RepoInfo, rev: str, mut v: ui.Vi
     let st = frame(mut v, l)
     v.col("readme", ui.Box { style: st }) { mut v =>
         v.row("bar", ui.Box { h: .Fixed(48.0), gap: 8.0, align: .Start, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-            tab(mut v, l, "README", .Book, 0, true, readme_link(a))
-            if !info.license.is_empty() { tab(mut v, l, info.license, .Law, 0, false, .Web { url: "https://github.com/${info.id.slug()}#license" }) }
+            tab(mut v, l, "README", .Some(.Book), 0, true, readme_link(a))
+            if !info.license.is_empty() { tab(mut v, l, info.license, .Some(.Law), 0, false, .Web { url: "https://github.com/${info.id.slug()}#license" }) }
         }
         rule(mut v, "r", l.border)
         v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") }

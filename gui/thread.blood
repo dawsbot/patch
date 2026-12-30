@@ -4,7 +4,7 @@ namespace patch_gui
 pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.ThreadTab, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let q = patch.Query.Thread { repo: repo.clone(), number }
     // A diff takes the whole width; everything else is read more easily in a column.
-    let (full, align): (f32, ui.Align) = if tab == .Files { (a.w - 48.0, .Center) } else { (a.full(), .Start) }
+    let (full, align): (f32, ui.Align) = if tab == .Files { (a.content_w() - 48.0, .Center) } else { (a.full(), .Start) }
     v.col("thread", ui.Box { w: .Fixed(full), gap: 16.0, align, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
         // The title and tabs keep to the column on every tab, so they stay put from one to the next.
         v.col("top", ui.Box { w: .Fixed(a.full()), gap: 16.0 }) { mut v =>
@@ -28,7 +28,7 @@ pub fn thread(a: App, l: Look, repo: patch.RepoId, number: u64, tab: patch.Threa
             .Checks => checks(a, l, repo, number, mut v)
             .Files => {
                 v.row("cols", ui.Box { gap: 16.0, align: .Start }) { mut v =>
-                    if a.w >= 1100.0 {
+                    if a.content_w() >= 1100.0 {
                         v.col("side", ui.Box { w: .Fixed(TREE), gap: 8.0 }) { mut v =>
                             say(mut v, "Files", bold(14.0), l.fg)
                             diff_tree(a, l, mut v)
@@ -88,7 +88,7 @@ priv fn thread_tabs(a: App, l: Look, repo: patch.RepoId, t: patch.Thread, p: pat
                 ("Conversation", Icon.CommentDiscussion, t.comments, patch.ThreadTab.Talk), ("Commits", Icon.GitCommit, p.commits, patch.ThreadTab.Commits),
                 ("Checks", Icon.Checklist, checks, patch.ThreadTab.Checks), ("Files changed", Icon.FileDiff, p.files, patch.ThreadTab.Files),
             ] {
-                tab(mut v, l, x.0, x.1, x.2, x.3 == at, .Page { page: .Thread { repo: repo.clone(), number: t.number, tab: x.3 } })
+                tab(mut v, l, x.0, .Some(x.1), x.2, x.3 == at, .Page { page: .Thread { repo: repo.clone(), number: t.number, tab: x.3 } })
             }
             v.space()
             v.col("st", ui.Box { w: .Hug, h: .Fixed(48.0), justify: .Center }) { mut v => stat(l, p.additions, p.deletions, true, mut v) }

@@ -1,0 +1,125 @@
+/// What the store tells about itself: the state of each question and a log of what happened, for the
+/// Cache & Prefetch inspector. Nothing here changes what the store does.
+namespace patch
+
+/// How many events the log keeps. The oldest go first, one by one.
+pub const LOG_ROOM: u64 = 200
+
+@derive(Copy, Eq, Show)
+pub enum EventKind { Nav, Cache, Network, Prefetch, Focus, Gc }
+
+pub fn EventKind.title(k: EventKind) -> str {
+    match k { .Nav => "Nav", .Cache => "Cache", .Network => "Network", .Prefetch => "Prefetch", .Focus => "Focus", .Gc => "GC" }
+}
+
+/// Something that happened. `at_ms` is on the app's monotonic clock.
+@derive(Eq, Show)
+pub struct StoreEvent {
+    pub at_ms: u64
+    pub kind: EventKind
+    /// The question it is about, or nothing.
+    pub key: str = ""
+    pub text: str
+    /// Whether it is about loading ahead of time, whatever its kind.
+    pub is_ahead: bool = false
+    pub is_problem: bool = false
+}
+
+/// Who made the last request for a question. `.Promoted` is a prefetch that the page took over.
+@derive(Copy, Eq, Show)
+pub enum Origin { Foreground, Prefetch, Promoted }
+
+pub fn Origin.title(o: Origin) -> str { match o { .Foreground => "FG", .Prefetch => "PF", .Promoted => "Promoted" } }
+
+/// How a question stands, by what matters most: what it is doing, then what it holds.
+@derive(Copy, Eq, Show)
+pub enum QueryState {
+    /// Out with a worker, for the page.
+    Fetching
+    /// Out with a worker, ahead of time.
+    Prefetching
+    /// Number `place` of the prefetches that wait.
+    Queued { place: u64 }
+    Retrying { attempt: u64, in_ms: u64 }
+    Error
+    /// On the page, and within its `staleTime`.
+    Fresh { left_ms: u64 }
+    /// On the page: asked again by the next visit or when the window gets focus.
+    Stale
+    /// Cached, and nothing on the page uses it.
+    Inactive { gc_in_ms: u64 }
+    /// A prefetch failed, and isn't tried again before this.
+    Cooldown { left_ms: u64 }
+    /// On the page, without an answer or a request: the page is about to ask.
+    Idle
+}
+
+/// Everything the store knows about one question.
+pub struct QueryInspect {
+    pub key: str
+    pub state: QueryState
+    pub is_active: bool
+    pub has_answer: bool
+    pub is_invalidated: bool
+    /// Whether it can be asked again from its key alone.
+    pub can_refetch: bool
+    pub origin: Origin
+    pub stale_time_ms: u64
+    pub fetched_at_ms: Option<u64>
+    /// How long the last request took, or has been out for.
+    pub duration_ms: Option<u64>
+    pub validated_epoch: u64
+    pub unused_since_ms: Option<u64>
+    pub error_msg: str
+    pub answer_summary: str
+}
+
+/// A key on one line: the parts a person reads, without the names a `latest` question lists.
+pub fn key_title(key: str) -> str {
+    let lines = key.split("\n")
+    let head = lines[0].trim()
+    if head.ends_with(" :") { head = head[0..(head.len() - 2)].clone() }
+    let names: u64 = 0
+    for i in 1..lines.len() { if !lines[i].is_empty() { names += 1 } }
+    if names == 0 { head } else { "$head (${plural(names, "name", "names")})" }
+}
+
+/// `850 ms`, `1.2s`, `42s`, `4m 18s`: a span of time, as short as it reads.
+pub fn span(ms: u64) -> str {
+    if ms < 1_000 { return "$ms ms" }
+    if ms < 10_000 { return "${ms / 1_000}.${ms % 1_000 / 100}s" }
+    let s = ms / 1_000
+    if s < 60 { "${s}s" } else { "${s / 60}m ${s % 60}s" }
+}
+
+/// What an answer holds, in a few words.
+pub fn Answer.summary(a: Answer) -> str {
+    match a {
+        .Me { me } => "Signed in as ${me.login}"
+        .Repos { repos } => plural(repos.len(), "repository", "repositories")
+        .Repo { info } => "Repo: ${info.id.slug()} (${commas(info.issues)} issues, ${commas(info.pulls)} pull requests)"
+        .People { people, total } => "People: ${people.len()} of ${commas(total)}"
+        .Refs { branches, tags } => "Refs: ${plural(branches.len(), "branch", "branches")}, ${plural(tags.len(), "tag", "tags")}"
+        .Dir { entries } => "Dir: ${plural(entries.len(), "entry", "entries")}"
+        .Latest { all, each, .. } => "Latest: ${plural(each.len(), "name", "names")}, ${plural(all, "commit", "commits")}"
+        .Paths { paths, is_cut } => "Paths: ${commas(paths.len())}${if is_cut { " (cut off)" } else { "" }}"
+        .Page { .. } => "Document"
+        .Blob { blob } => "Blob: ${file_size(blob.size)}${if blob.is_binary { " (binary)" } else { "" }}"
+        .Commits { commits, more } => "Commits: ${commits.len()}${if more { ", more to come" } else { "" }}"
+        .Commit { commit, files, additions, deletions } => "Commit ${short_sha(commit.sha)}: ${plural(files.len(), "file", "files")}, +$additions −$deletions"
+        .Releases { releases, more } => "Releases: ${releases.len()}${if more { ", more to come" } else { "" }}"
+        .Tickets { tickets, open, closed, .. } => "Tickets: ${tickets.len()} (${commas(open)} open, ${commas(closed)} closed)"
+        .IssueMeta { meta } => "Issue form: ${plural(meta.labels.len(), "label", "labels")}, ${plural(meta.assignees.len(), "assignee", "assignees")}"
+        .Thread { thread } => "Thread #${thread.number}: ${plural(thread.events.len(), "event", "events")}"
+        .Events { events, more } => "Events: ${events.len()}${if more.is_empty() { "" } else { ", more to come" }}"
+        .ReviewThreads { threads } => "Review threads: ${threads.len()}"
+        .Files { files } => "Files: ${files.len()}"
+        .Checks { checks } => "Checks: ${checks.len()}"
+        .Workflows { workflows } => "Workflows: ${workflows.len()}"
+        .Runs { runs, total } => "Runs: ${runs.len()} of ${commas(total)}"
+        .Run { detail } => "Run #${detail.run.number}: ${plural(detail.jobs.len(), "job", "jobs")}"
+        .Annotations { notes } => "Annotations: ${notes.len()}"
+        .Log { lines } => "Log: ${plural(lines.len(), "line", "lines")}"
+        .Picture { bytes } => "Picture: ${file_size(bytes.len())}"
+    }
+}

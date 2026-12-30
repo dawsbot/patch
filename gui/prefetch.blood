@@ -83,9 +83,14 @@ pub struct Prefetcher {
     /// The pages of this visit that are dealt with, and how many requests each came to.
     priv done: Map<patch.Page, u64>
     priv is_paused: bool = false
+    /// What it decided since `notes` were last taken, for the inspector's log.
+    pub notes: Vec<str> = []
+    /// The pages of this visit that a note has told of.
+    priv told: Set<patch.Page>
+    priv was_covered: bool = false
 }
 
-pub fn Prefetcher.new() -> Prefetcher { Prefetcher { done: Map.new() } }
+pub fn Prefetcher.new() -> Prefetcher { Prefetcher { done: Map.new(), told: Set.new() } }
 
 /// Whether it has to look again soon although nothing else happens.
 pub fn Prefetcher.is_counting(p: Prefetcher) -> bool {
@@ -104,8 +109,12 @@ pub fn Prefetcher.look(mut p: Prefetcher, mode: PrefetchMode, visit: u64, f: Tar
     // The page was left and the new one isn't drawn yet.
     if f.visit != visit { p.pointer = .None; p.keyboard = .None; return }
     if mode == .Hover {
-        for on in [dwell(mut p.pointer, link_at(f, w, w.hovered()), now_ms), dwell(mut p.keyboard, link_at(f, w, w.focused()), now_ms)] {
-            if on is .Some(page) && !p.waiting.contains(page) { p.waiting.push(page.clone()) }
+        let who = ["Pointer", "Keyboard"]
+        let on = [dwell(mut p.pointer, link_at(f, w, w.hovered()), now_ms), dwell(mut p.keyboard, link_at(f, w, w.focused()), now_ms)]
+        for i in 0..2 {
+            let .Some(page) = on[i] else { continue }
+            p.note("${who[i]} rested $HOVER_INTENT_MS ms on ${page_label(page, .None)}: intent fired")
+            if !p.waiting.contains(page) { p.waiting.push(page.clone()) }
         }
         // The links pointed at last matter most.
         if p.waiting.len() > MAX_PREFETCH_WAIT { p.waiting = p.waiting.slice(p.waiting.len() - MAX_PREFETCH_WAIT, p.waiting.len()) }
@@ -117,12 +126,21 @@ pub fn Prefetcher.look(mut p: Prefetcher, mode: PrefetchMode, visit: u64, f: Tar
         // Whatever still waits may be gone from the screen.
         if mode == .Viewport { p.waiting.clear() }
     }
+    let settled = false
     if p.moved_ms is .Some(at) {
         if now_ms < at + SCROLL_SETTLE_MS { return }
         p.moved_ms = .None
         p.seen = .None
+        settled = true
     }
-    if mode == .Viewport && is_covered { p.waiting.clear(); p.seen = .None; return }
+    if mode == .Viewport && is_covered {
+        if !p.was_covered { p.note("A menu opened: links under it wait until it closes") }
+        p.was_covered = true
+        p.waiting.clear()
+        p.seen = .None
+        return
+    }
+    p.was_covered = false
     let seen = Seen { frame: f.count, scrolled, h: w.slab.v.vh }
     if p.seen == .Some(seen) || mode == .Render && p.done.len() >= MAX_RENDER_PREFETCH_PAGES { return }
     p.seen = .Some(seen)
@@ -150,7 +168,15 @@ pub fn Prefetcher.look(mut p: Prefetcher, mode: PrefetchMode, visit: u64, f: Tar
         }
         p.waiting.push(page.clone())
     }
+    // The same pages are found again with every frame, so only new ones are worth telling.
+    let fresh: u64 = 0
+    for page in p.waiting { if p.told.insert(page.clone()) { fresh += 1 } }
+    if fresh > 0 { p.note("${if settled { "Scroll settled" } else { "Page drawn" }}: ${patch.plural(fresh, "more page", "more pages")} to load ahead (${mode.title()})") }
+    else if settled { p.note("Scroll settled: nothing new to load ahead") }
 }
+
+/// Nobody may be taking the notes.
+priv fn Prefetcher.note(mut p: Prefetcher, move words: str) { if p.notes.len() < 32 { p.notes.push(move words) } }
 
 /// Takes a page off the list, for the rest of the visit when links count for being there.
 pub fn Prefetcher.finish(mut p: Prefetcher, page: patch.Page, cost: u64) {
@@ -221,6 +247,8 @@ priv fn is_visible(w: ui.Scene<Do>, node: u64) -> bool {
         if w.slab.v.decl.kind[i] is .Scroll {
             let by = w.scroll_of(w.slab.v.decl.id[i])
             let port = w.slab.laid.target[i]
+            // What sticks out sideways is cut off too: the inspector is there.
+            if r.x >= port.x + port.w || r.x + r.w <= port.x { return false }
             top = std.num.max(top - by, port.y)
             end = std.num.min(end - by, port.y + port.h)
         }
@@ -232,15 +260,126 @@ priv fn is_visible(w: ui.Scene<Do>, node: u64) -> bool {
 /// it goes on with whatever happens next in the window: nothing wakes it only to try again.
 pub fn App.look_ahead(mut a: App, f: Targets.Frame, w: ui.Scene<Do>) {
     if a.prefetch_mode != .None && a.store.is_prefetch_paused(a.now_ms) { a.prefetcher.pause(); return }
+    if a.prefetcher.is_paused { a.store.debug_note(.Prefetch, "The pause is over: looking for links again", a.now_ms) }
     a.prefetcher.resume(a.store)
     a.prefetcher.look(a.prefetch_mode, a.visit, f, w, a.menu != .None, a.scrolled, a.now_ms)
+    for words in move std.mem.take(mut a.prefetcher.notes) { a.store.debug_note(.Prefetch, words, a.now_ms) }
+    let over: u64 = 0
     for page in a.prefetcher.waiting.clone() {
         let qs = page.prefetch_wants(a.store)
         // A link that someone points at is worth its requests, however many went out before.
         let cost = if a.prefetch_mode == .Hover { 0 } else { a.store.prefetch_cost(qs, a.now_ms) }
-        if a.prefetcher.spent() + cost > MAX_BULK_COST { a.prefetcher.finish(page, 0); continue }
+        if a.prefetcher.spent() + cost > MAX_BULK_COST { a.prefetcher.finish(page, 0); over += 1; continue }
         if qs.len() > a.store.prefetch_room() { break }
         a.store.prefetch(move qs, a.now_ms)
         a.prefetcher.finish(page, cost)
     }
+    if over > 0 { a.store.debug_note(.Prefetch, "Skipped ${patch.plural(over, "page", "pages")}: over this visit's budget (${a.prefetcher.spent()}/$MAX_BULK_COST requests)", a.now_ms) }
+}
+
+// What the inspector shows of all this.
+
+/// How long the pointer or the keyboard has been on a link, up to `HOVER_INTENT_MS`.
+@derive(Copy, Eq, Show)
+pub struct Dwell { pub ms: u64, pub is_done: bool }
+
+priv fn dwell_of(slot: Option<Intent>, now_ms: u64) -> Option<Dwell> {
+    let .Some(i) = slot else { return .None }
+    .Some(Dwell { ms: std.num.min(now_ms.saturating_sub(i.since_ms), HOVER_INTENT_MS), is_done: i.is_done })
+}
+
+pub fn Prefetcher.pointer_dwell(p: Prefetcher, now_ms: u64) -> Option<Dwell> { dwell_of(p.pointer, now_ms) }
+pub fn Prefetcher.keyboard_dwell(p: Prefetcher, now_ms: u64) -> Option<Dwell> { dwell_of(p.keyboard, now_ms) }
+
+/// How long the page has been lying still after a scroll, until that is `SCROLL_SETTLE_MS`.
+pub fn Prefetcher.settling_ms(p: Prefetcher, now_ms: u64) -> Option<u64> {
+    let .Some(at) = p.moved_ms else { return .None }
+    let ms = now_ms.saturating_sub(at)
+    if ms < SCROLL_SETTLE_MS { .Some(ms) } else { .None }
+}
+
+/// How many pages of this visit are dealt with.
+pub fn Prefetcher.done_count(p: Prefetcher) -> u64 { p.done.len() }
+
+/// What the pointer or the keyboard is on, and the page if that is a link to one.
+@derive(Eq)
+pub struct Spot { pub id: ui.Id = ui.NO_KEY, pub page: Option<patch.Page> = .None }
+
+/// A page that the window links to, `times` over, and whether any of its links shows.
+@derive(Eq)
+pub struct Found { pub page: patch.Page, pub visible: bool, pub times: u64 }
+
+/// What the last frame has for the prefetcher to go by.
+@derive(Eq)
+pub struct Xray { pub pointer: Spot = Spot {}, pub keyboard: Spot = Spot {}, pub links: Vec<Found> = [] }
+
+pub fn Targets.Frame.xray(f: Targets.Frame, w: ui.Scene<Do>) -> Xray {
+    let at: Map<patch.Page, u64> = Map.new()
+    let links: Vec<Found> = []
+    for t in f.links {
+        let visible = w.slab.v.decl.find(t.id) is .Some(node) && is_visible(w, node.to_u64())
+        if at.lookup(t.page) is .Some(i) {
+            links[i].times += 1
+            if visible { links[i].visible = true }
+        } else {
+            at.insert(t.page.clone(), links.len())
+            links.push(Found { page: t.page.clone(), visible, times: 1 })
+        }
+    }
+    Xray { pointer: spot(f, w, w.hovered()), keyboard: spot(f, w, w.focused()), links }
+}
+
+priv fn spot(f: Targets.Frame, w: ui.Scene<Do>, id: ui.Id) -> Spot {
+    Spot { id, page: if link_at(f, w, id) is .Some(t) { .Some(t.page.clone()) } else { .None } }
+}
+
+/// What colour a state is.
+@derive(Copy, Eq, Show)
+pub enum Hue { Quiet, Good, Busy, Ahead, Wait, Bad }
+
+/// A link, and why its page is loaded ahead of time or isn't.
+pub struct TargetInspect { pub page: patch.Page, pub label: str, pub visible: bool, pub times: u64, pub cost: u64, pub status: str, pub hue: Hue }
+
+pub fn App.inspect_target(a: App, x: Found) -> TargetInspect {
+    let qs = x.page.prefetch_wants(a.store)
+    let cost = a.store.prefetch_cost(qs, a.now_ms)
+    let (status, hue) = a.diagnose(x, qs, cost)
+    TargetInspect { page: x.page.clone(), label: page_label(x.page, a.page.repo()), visible: x.visible, times: x.times, cost, status, hue }
+}
+
+/// The first reason that holds, in the order in which the store and the prefetcher look.
+priv fn App.diagnose(a: App, x: Found, qs: Vec<patch.Query>, cost: u64) -> (str, Hue) {
+    let now = a.now_ms
+    let loading = false
+    let queued = false
+    let held = true
+    let fresh_ms: u64 = patch.GC_TIME_MS
+    let rest_ms: u64 = 0
+    for q in qs {
+        let key = q.key()
+        if a.store.is_prefetching(key) { return ("Prefetching", .Ahead) }
+        if a.store.is_loading(q) { loading = true }
+        if a.store.is_queued(key) { queued = true }
+        if !a.store.holds(key) { held = false }
+        fresh_ms = std.num.min(fresh_ms, a.store.prefetch_fresh_ms(q, key, now))
+        rest_ms = std.num.max(rest_ms, a.store.cooldown_ms(key, now))
+    }
+    if loading { return ("FG loading", .Busy) }
+    if queued { return ("Queued", .Ahead) }
+    if held && cost == 0 { return (if fresh_ms > 0 { "Cached (PF fresh, ${patch.span(fresh_ms)})" } else { "Cached (on this page)" }, .Good) }
+    let paused_ms = a.store.stats(now).paused_left_ms
+    if paused_ms > 0 { return ("Paused (${patch.span(paused_ms)})", .Wait) }
+    if rest_ms > 0 { return ("Failed cooldown (${patch.span(rest_ms)})", .Bad) }
+    let mode = a.prefetch_mode
+    if mode == .None { return ("Prefetch is off", .Quiet) }
+    if mode != .Hover {
+        let sent = a.prefetcher.done.lookup(x.page) ?? 0
+        if sent == 0 && cost > 0 && a.prefetcher.spent() + cost > MAX_BULK_COST { return ("Over budget (${a.prefetcher.spent()}/$MAX_BULK_COST)", .Wait) }
+        if a.prefetcher.done.contains(x.page) { return ("Done this visit", .Good) }
+        if mode == .Render && a.prefetcher.done.len() >= MAX_RENDER_PREFETCH_PAGES { return ("Page limit (${a.prefetcher.done.len()}/$MAX_RENDER_PREFETCH_PAGES)", .Wait) }
+    }
+    if mode != .Render && !x.visible { return ("Off-screen", .Quiet) }
+    if mode == .Viewport && a.menu != .None { return ("Under a menu", .Wait) }
+    if mode != .Hover && a.prefetcher.settling_ms(now) is .Some(_) { return ("Settling", .Wait) }
+    ("Ready", .Quiet)
 }

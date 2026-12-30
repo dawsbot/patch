@@ -8,7 +8,7 @@ pub fn folder(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: u
         if has_readme && a.laid.contains("page") {
             let st = frame(mut v, l)
             v.col("readme", ui.Box { style: st }) { mut v =>
-                v.row("bar", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => tab(mut v, l, "README", .Book, 0, true, readme_link(a)) }
+                v.row("bar", ui.Box { h: .Fixed(48.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => tab(mut v, l, "README", .Some(.Book), 0, true, readme_link(a)) }
                 rule(mut v, "r", l.border)
                 v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") }
             }

@@ -1,0 +1,551 @@
+/// The inspector: a panel beside the page that shows what the cache and the prefetcher do, as they do
+/// it. It reads the store and the prefetcher; its buttons are the only things in it that change them.
+namespace patch_gui
+
+pub const DEBUG_W: f32 = 420.0
+/// The page keeps at least this much.
+pub const MIN_CONTENT_W: f32 = 320.0
+
+/// How wide the panel is in a window `w` wide.
+pub fn debug_width(w: f32) -> f32 { std.num.min(DEBUG_W, std.f32.floor(w * 0.45)) }
+
+pub fn App.debug_w(a: App) -> f32 { if a.debug_open { debug_width(a.w) } else { 0.0 } }
+
+/// The width that is left for the page.
+pub fn App.content_w(a: App) -> f32 { if a.debug_open { std.num.max(a.w - a.debug_w(), MIN_CONTENT_W) } else { a.w } }
+
+@derive(Copy, Eq, Show)
+pub enum DebugTab { Cache, Prefetch, Events }
+
+pub fn DebugTab.title(t: DebugTab) -> str { match t { .Cache => "Cache", .Prefetch => "Prefetch", .Events => "Events" } }
+
+/// Which questions the list shows.
+@derive(Copy, Eq, Show)
+pub enum QueryFilter { All, Active, Loading, Prefetch, Stale, Inactive, Error }
+
+pub fn QueryFilter.title(f: QueryFilter) -> str {
+    match f { .All => "All", .Active => "Active", .Loading => "Loading", .Prefetch => "Prefetch", .Stale => "Stale", .Inactive => "Inactive", .Error => "Error" }
+}
+
+pub fn QueryFilter.takes(f: QueryFilter, x: patch.QueryInspect) -> bool {
+    match f {
+        .All => true
+        .Active => x.is_active
+        .Loading => x.state is .Fetching | .Prefetching | .Retrying { .. }
+        .Prefetch => x.origin != .Foreground || x.state is .Prefetching | .Queued { .. } | .Cooldown { .. }
+        .Stale => x.state == .Stale
+        .Inactive => x.state is .Inactive { .. }
+        .Error => x.state is .Error | .Cooldown { .. } | .Retrying { .. }
+    }
+}
+
+/// What a button of the panel does.
+@derive(Eq)
+pub enum DebugDo {
+    Show { tab: DebugTab }
+    Queries { filter: QueryFilter }
+    /// `.None` is every kind.
+    Events { only: Option<patch.EventKind> }
+    /// Open or close a question's details.
+    Pick { key: str }
+    Refetch { key: str }
+    Invalidate { key: str }
+    Evict { key: str }
+    /// Prefetch one page now.
+    Load { page: patch.Page }
+    Sweep
+    Clear
+    ClearLog
+    /// Copy the events, or everything there is.
+    Copy { events_only: bool }
+}
+
+pub struct Debug {
+    pub tab: DebugTab = .Cache
+    pub queries: QueryFilter = .All
+    pub events: Option<patch.EventKind> = .None
+    pub find: str = ""
+    pub xray: Xray = Xray {}
+    /// When something was copied, to say so for a moment.
+    pub copied_ms: Option<u64> = .None
+}
+
+/// Another name than any fold of a page has.
+priv fn pick_key(key: str) -> str { "query $key" }
+
+pub fn App.inspector(mut a: App, move act: DebugDo) {
+    match move act {
+        .Show { tab } => a.debug.tab = tab
+        .Queries { filter } => a.debug.queries = filter
+        .Events { only } => a.debug.events = only
+        .Pick { key } => {
+            let name = pick_key(key)
+            if !a.open.remove(name) { let _ = a.open.insert(name) }
+        }
+        .Refetch { key } => a.store.debug_refetch(key, a.visit_epoch, a.now_ms)
+        .Invalidate { key } => { a.store.debug_invalidate(key); a.ask() }
+        .Evict { key } => { a.store.debug_evict(key); a.lost_answers() }
+        .Load { page } => {
+            a.store.debug_note(.Prefetch, "Prefetch from the inspector: ${page_label(page, .None)}", a.now_ms)
+            a.store.prefetch(page.prefetch_wants(a.store), a.now_ms)
+        }
+        .Sweep => a.store.debug_sweep(a.now_ms)
+        .Clear => { a.store.debug_clear(a.now_ms); a.lost_answers() }
+        .ClearLog => a.store.debug_clear_log()
+        .Copy { events_only } => {
+            a.debug.copied_ms = .Some(a.now_ms)
+            a.chores.push(.Copy { text: a.inspector_report(events_only) })
+        }
+    }
+}
+
+/// Answers are gone, so whatever was laid out from them is too, and the page asks for its own again.
+priv fn App.lost_answers(mut a: App) {
+    a.laid.clear()
+    a.rows.clear()
+    a.ask()
+}
+
+/// A page by the end of its address: `issues/12`, `blob/HEAD/gui/app.blood`. The repository is only
+/// named when it isn't `here`.
+pub fn page_label(p: patch.Page, here: Option<patch.RepoId>) -> str {
+    let .Some(repo) = p.repo() else { return if p is .Home { search } && !search.is_empty() { "search $search" } else { "home" } }
+    let tail = match p {
+        .Home { .. } => ""
+        .Code { rev, path, .. } => if rev.is_empty() && path.is_empty() { return repo.slug() } else { "tree/${rev_path(rev, path)}" }
+        .File { rev, path, .. } => "blob/${rev_path(rev, path)}"
+        .Commits { rev, path, page, .. } => "commits/${rev_path(rev, path)}${page_no(page)}"
+        .Commit { sha, .. } => "commit/${patch.short_sha(sha)}"
+        .Releases { page, .. } => "releases${page_no(page)}"
+        .Tickets { pulls, search, page, .. } => "${if pulls { "pulls" } else { "issues" }}${if search.is_empty() { "" } else { " $search" }}${page_no(page)}"
+        .NewIssue { .. } => "issues/new"
+        .Thread { number, tab, .. } => match tab { .Talk => "issues/$number", .Commits => "pull/$number/commits", .Checks => "pull/$number/checks", .Files => "pull/$number/files" }
+        .Actions { workflow, page, .. } => "actions${if workflow == 0 { "" } else { "/workflows/$workflow" }}${page_no(page)}"
+        .Run { id, job, .. } => "actions/runs/$id${if job == 0 { "" } else { "/job/$job" }}"
+    }
+    if here is .Some(x) && x == repo { tail } else { "${repo.slug()}/$tail" }
+}
+
+priv fn page_no(n: u64) -> str { if n > 1 { " page $n" } else { "" } }
+
+priv fn rev_path(rev: str, path: str) -> str { "${if rev.is_empty() { "HEAD" } else { rev }}${if path.is_empty() { "" } else { "/$path" }}" }
+
+/// The words on a question's badge, and its colour.
+pub fn state_words(x: patch.QueryInspect, now_ms: u64) -> (str, Hue) {
+    match x.state {
+        .Fetching => ("FG FETCH", .Busy)
+        .Prefetching => ("PF FETCH", .Ahead)
+        .Queued { place } => ("QUEUED #$place", .Ahead)
+        .Retrying { attempt, in_ms } => ("RETRY $attempt/${patch.MAX_RETRIES} · ${patch.span(in_ms)}", .Wait)
+        .Error => ("ERROR", .Bad)
+        .Fresh { left_ms } => ("FRESH ${patch.span(left_ms)}", .Good)
+        .Stale => (if x.fetched_at_ms is .Some(at) { "STALE ${patch.span(now_ms.saturating_sub(at))}" } else { "INVALIDATED" }, .Wait)
+        .Inactive { gc_in_ms } => ("INACTIVE · GC ${patch.span(gc_in_ms)}", .Quiet)
+        .Cooldown { left_ms } => ("COOLDOWN ${patch.span(left_ms)}", .Bad)
+        .Idle => ("NOT ASKED", .Quiet)
+    }
+}
+
+/// What prefetching is up to, or what it waits for.
+pub fn App.prefetch_activity(a: App) -> (str, Hue) {
+    let n = a.store.stats(a.now_ms)
+    let line = n.queued + a.prefetcher.waiting.len()
+    if n.paused_left_ms > 0 { return ("Paused for ${patch.span(n.paused_left_ms)} (rate limit / auth)", .Wait) }
+    if line > 0 && (a.store.flying > 0 || n.retrying > 0) {
+        return ("Blocked: the page's own requests go first (${a.store.flying} out, ${n.retrying} retrying)", .Wait)
+    }
+    if a.store.prefetch_flying > 0 { return ("Loading ${patch.plural(a.store.prefetch_flying, "query", "queries")} ahead of time", .Ahead) }
+    if line > 0 { return ("Waiting to go out", .Ahead) }
+    match a.prefetch_mode {
+        .None => ("Off: links only load when clicked", .Quiet)
+        .Hover => ("Idle: rest on a link for $HOVER_INTENT_MS ms", .Quiet)
+        .Viewport => ("Idle: links load once they are on screen", .Quiet)
+        .Render => ("Idle: every link was looked at", .Quiet)
+    }
+}
+
+/// Seconds since the start, as the log counts them: `+12.4s`.
+priv fn stamp(a: App, at_ms: u64) -> str {
+    let ms = a.store.since_start(at_ms)
+    "+${ms / 1_000}.${ms % 1_000 / 100}s"
+}
+
+/// All of it as text, for a report of something that went wrong.
+pub fn App.inspector_report(a: App, events_only: bool) -> str {
+    let out: Vec<str> = []
+    if !events_only {
+        let n = a.store.stats(a.now_ms)
+        out.push("Patch ${patch.VERSION} · Cache & Prefetch at ${stamp(a, a.now_ms)}")
+        out.push("Page: ${a.page.url()}")
+        out.push("FG ${a.store.flying} · PF ${a.store.prefetch_flying}/${patch.MAX_PREFETCH_INFLIGHT} · Queue ${n.queued}/${patch.MAX_PREFETCH_QUEUE} · Retry ${n.retrying} · Cache ${n.cached}/${n.room} (${n.active} active) · Visit #${a.visit} (epoch ${a.visit_epoch}) · Focus ${if a.window_focused { "on" } else { "off" }}")
+        out.push("Mode: ${a.prefetch_mode.title()} · ${a.prefetch_activity().0}")
+        out.push("Visit budget: ${a.prefetcher.spent()}/$MAX_BULK_COST requests, ${a.prefetcher.done_count()}/$MAX_RENDER_PREFETCH_PAGES pages")
+        out.push("\n## Queries")
+        for x in a.store.inspect(a.now_ms) {
+            let about = if x.error_msg.is_empty() { x.answer_summary } else { x.error_msg }
+            out.push("- [${state_words(x, a.now_ms).0}] ${patch.key_title(x.key)} · ${x.origin.title()}${if x.duration_ms is .Some(ms) { " · ${patch.span(ms)}" } else { "" }}${if about.is_empty() { "" } else { " · $about" }}")
+        }
+        out.push("\n## Links on the page")
+        for f in a.debug.xray.links {
+            let t = a.inspect_target(f)
+            out.push("- [${t.status}] ${t.label} · ${patch.plural(t.cost, "request", "requests")} · ${if t.visible { "visible" } else { "off-screen" }}")
+        }
+        out.push("\n## Events, newest first")
+    }
+    for e in a.store.events() {
+        if events_only && a.debug.events is .Some(only) && !is_kind(e, only) { continue }
+        out.push("${stamp(a, e.at_ms)} [${e.kind.title()}] ${e.text}${if e.key.is_empty() { "" } else { " · ${patch.key_title(e.key)}" }}")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether an event belongs under a filter. A prefetch's requests are the network's too.
+priv fn is_kind(e: patch.StoreEvent, only: patch.EventKind) -> bool { e.kind == only || only == .Prefetch && e.is_ahead }
+
+/// A state's text colour and the colour behind it.
+priv fn hue_colors(l: Look, h: Hue) -> (ui.Color, ui.Color) {
+    match h {
+        .Quiet => (l.muted, l.counter)
+        .Good => (l.success, l.success_tint)
+        .Busy => (l.accent, l.accent_tint)
+        .Ahead => (l.done, l.done_tint)
+        .Wait => (l.warn, l.warn_tint)
+        .Bad => (l.danger, l.danger_tint)
+    }
+}
+
+/// The button in the top bar.
+pub fn inspector_button(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(if a.debug_open { l.accent_tint } else { ui.Color.clear() }), hover_bg: .Some(l.hover), radius: 6.0 })
+    v.row("Inspector", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v => icon(mut v, .Pulse, 16.0, if a.debug_open { l.accent } else { l.muted }) }
+    on_act(mut v, .ToggleDebug)
+    v.describe_click_label("Inspector")
+}
+
+/// The panel, `w` by `h`.
+pub fn inspector_panel(a: App, l: Look, w: f32, h: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let all = a.store.inspect(a.now_ms)
+    // The border, and the padding at both sides.
+    let room = w - 1.0 - 24.0
+    v.row("debug", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.canvas), clip_children: true }) }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.border) }) })
+        v.col("panel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            rule(mut v, "top", l.border)
+            v.col("head", ui.Box { style: v.style(ui.Style { bg: .Some(l.inset) }) }) { mut v =>
+                title_bar(a, l, mut v)
+                dashboard(a, l, mut v)
+                v.row("tabs", ui.Box { h: .Fixed(36.0), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    for tab in [DebugTab.Cache, .Prefetch, .Events] {
+                        let n = match tab { .Cache => all.len(), .Prefetch => a.debug.xray.links.len(), .Events => a.store.log_len() }
+                        panel_tab(mut v, l, tab, n, a.debug.tab == tab)
+                    }
+                }
+            }
+            rule(mut v, "edge", l.border)
+            match a.debug.tab {
+                .Cache => cache_tab(a, l, all, room, mut v)
+                .Prefetch => prefetch_tab(a, l, mut v)
+                .Events => events_tab(a, l, room, mut v)
+            }
+        }
+    }
+}
+
+priv fn title_bar(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row("title", ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, right: 6.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        line(mut v, "name", "Cache & Prefetch", bold(14.0), l.fg, .Fill)
+        let copied = a.debug.copied_ms is .Some(at) && a.now_ms < at + 2_000
+        small_button(mut v, l, "copy", if copied { "Copied" } else { "Copy log" }, true, .Copy { events_only: false })
+        round_button(mut v, l, "Close", .X, true, .Plain { act: .ToggleDebug })
+    }
+}
+
+/// How everything stands, whichever tab is open.
+priv fn dashboard(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let n = a.store.stats(a.now_ms)
+    v.col("board", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 8.0, specified: true } }) { mut v =>
+        v.row("one", ui.Box { gap: 6.0 }) { mut v =>
+            tile(mut v, l, "FG", "${a.store.flying}", if a.store.flying > 0 { .Busy } else { .Quiet })
+            tile(mut v, l, "PF", "${a.store.prefetch_flying}/${patch.MAX_PREFETCH_INFLIGHT}", if a.store.prefetch_flying > 0 { .Ahead } else { .Quiet })
+            tile(mut v, l, "Queue", "${n.queued}/${patch.MAX_PREFETCH_QUEUE}", if n.queued > 0 { .Ahead } else { .Quiet })
+            tile(mut v, l, "Retry", "${n.retrying}", if n.retrying > 0 { .Wait } else { .Quiet })
+        }
+        v.row("two", ui.Box { gap: 6.0 }) { mut v =>
+            tile(mut v, l, "Cache", "${n.cached}/${n.room}", .Quiet)
+            tile(mut v, l, "Active", "${n.active}", .Quiet)
+            tile(mut v, l, "Visit", "#${a.visit} ep ${a.visit_epoch}", .Quiet)
+            tile(mut v, l, "Focus", if a.window_focused { "On" } else { "Off" }, .Quiet)
+        }
+        let box = v.style(ui.Style { bg: .Some(l.canvas), border: .Some(l.border), border_w: 1.0, radius: 6.0, clip_children: true })
+        v.row("modes", ui.Box { h: .Fixed(28.0), style: box }) { mut v =>
+            for m in [(PrefetchMode.None, "None"), (.Hover, "Hover"), (.Viewport, "View"), (.Render, "Render")] {
+                let on = m.0 == a.prefetch_mode
+                let st = v.style(ui.Style { bg: .Some(if on { l.accent_fill } else { ui.Color.clear() }), hover_bg: .Some(if on { l.accent_fill } else { l.hover }) })
+                v.row(m.1, ui.Box { h: .Fill, align: .Center, justify: .Center, style: st }) { mut v => say(mut v, m.1, medium(12.0), if on { rgb(0xFFFFFF) } else { l.fg }) }
+                on_act(mut v, .SetPrefetch { mode: m.0 })
+                v.describe_label("Prefetch: ${m.0.title()}")
+                v.describe_radio(on)
+            }
+        }
+        v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+            face(mut v, l, "refresh", "Refresh", true)
+            on_act(mut v, .Refresh)
+            small_button(mut v, l, "sweep", "Sweep GC", true, .Sweep)
+            small_button(mut v, l, "clear", "Clear cache", true, .Clear)
+        }
+        if n.paused_left_ms > 0 {
+            let st = v.style(ui.Style { bg: .Some(l.warn_tint), border: .Some(l.warn), border_w: 1.0, radius: 6.0 })
+            v.row("paused", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                icon(mut v, .Alert, 14.0, l.warn)
+                line(mut v, "words", "Prefetch paused for ${patch.span(n.paused_left_ms)} (rate limit / auth)", medium(12.0), l.fg, .Fill)
+            }
+        }
+    }
+}
+
+/// A number under its name. It has a colour while there is something going on.
+priv fn tile(mut v: ui.View<Do>, l: Look, name: str, value: str, h: Hue) needs { Pictures, Targets } {
+    let (ink, wash) = hue_colors(l, h)
+    let calm = h == .Quiet
+    let st = v.style(ui.Style { bg: .Some(if calm { l.canvas } else { wash }), border: .Some(if calm { l.border } else { ink }), border_w: 1.0, radius: 6.0 })
+    v.col(name, ui.Box { w: .Fill, h: .Fixed(40.0), justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        line(mut v, "name", name, regular(11.0), if calm { l.muted } else { ink }, .Fill)
+        line(mut v, "value", value, ui.Font { tabular_digits: true, ..bold(13.0) }, if calm { l.fg } else { ink }, .Fill)
+    }
+}
+
+priv fn panel_tab(mut v: ui.View<Do>, l: Look, tab: DebugTab, n: u64, on: bool) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover), radius: 6.0 })
+    let under = v.style(ui.Style { bg: .Some(if on { l.tab_line } else { ui.Color.clear() }), radius: 1.0 })
+    v.col(tab.title(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("b", ui.Box { h: .Fixed(30.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+            say(mut v, tab.title(), if on { bold(12.0) } else { regular(12.0) }, l.fg)
+            say(mut v, "$n", ui.Font { tabular_digits: true, ..medium(11.0) }, l.muted)
+        }
+        on_act(mut v, .Debug { act: .Show { tab } })
+        v.describe_label(tab.title())
+        v.describe_radio(on)
+        v.space()
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(2.0), style: under })
+    }
+}
+
+/// How the panel's small buttons look. One that is off does nothing now.
+priv fn face(mut v: ui.View<Do>, l: Look, key: str, label: str, on: bool) needs { Pictures, Targets } {
+    let st = v.style(ui.Style { bg: .Some(l.button), hover_bg: .Some(if on { l.button_hover } else { l.button }), border: .Some(l.border), border_w: 1.0, radius: 6.0, opacity: if on { 1.0 } else { 0.45 } })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v => say(mut v, label, medium(12.0), l.fg) }
+}
+
+priv fn small_button(mut v: ui.View<Do>, l: Look, key: str, label: str, on: bool, move act: DebugDo) needs { Pictures, Targets } {
+    face(mut v, l, key, label, on)
+    if on { on_act(mut v, .Debug { act: move act }) }
+}
+
+/// A state in a word or two.
+priv fn badge(mut v: ui.View<Do>, l: Look, key: str, words: str, h: Hue) needs { Pictures, Targets } {
+    let (ink, wash) = hue_colors(l, h)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { bg: .Some(wash), radius: 9.0 }) }) { mut v => say(mut v, words, ui.Font { tabular_digits: true, ..medium(11.0) }, ink) }
+}
+
+/// Choices side by side, in as many rows as they take.
+priv fn pills(mut v: ui.View<Do>, l: Look, key: str, room: f32, all: Vec<(str, bool, DebugDo)>) needs { Pictures, Targets } {
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..all.len() {
+        let n = std.f32.ceil(v.measure_text(all[i].0, medium(11.0))) + 16.0
+        if used + n > room && used > 0.0 { rows.push([]); used = 0.0 }
+        rows[rows.len() - 1].push(i)
+        used += n + 4.0
+    }
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        for r in 0..rows.len() {
+            v.row("r$r", ui.Box { gap: 4.0 }) { mut v =>
+                for i in rows[r] {
+                    let (name, on, act) = (all[i].0.clone(), all[i].1, all[i].2.clone())
+                    let st = v.style(ui.Style { bg: .Some(if on { l.accent_tint } else { ui.Color.clear() }), hover_bg: .Some(if on { l.accent_tint } else { l.hover }), border: .Some(if on { l.accent } else { l.border }), border_w: 1.0, radius: 11.0 })
+                    v.row(name, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v => say(mut v, name, medium(11.0), if on { l.accent } else { l.muted }) }
+                    on_act(mut v, .Debug { act: move act })
+                    v.describe_label(name)
+                    v.describe_radio(on)
+                }
+            }
+        }
+    }
+}
+
+/// The message in a list with nothing in it.
+priv fn nothing(mut v: ui.View<Do>, l: Look, words: str) needs { Pictures, Targets } {
+    v.col("none", ui.Box { align: .Center, pad: ui.Insets.xy(12.0, 32.0) }) { mut v => say(mut v, words, regular(12.0), l.muted) }
+}
+
+/// A name, and what it stands at.
+priv fn note_line(mut v: ui.View<Do>, l: Look, name: str, value: str, ink: ui.Color) needs { Pictures, Targets } {
+    v.row(name, ui.Box { gap: 8.0, align: .Start }) { mut v =>
+        v.col("name", ui.Box { w: .Fixed(84.0) }) { mut v => prose(mut v, "t", name, regular(12.0), l.muted) }
+        prose(mut v, "value", value, if name == "Key" { mono(12.0) } else { regular(12.0) }, ink)
+    }
+}
+
+priv fn cache_tab(a: App, l: Look, all: Vec<patch.QueryInspect>, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("tools", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        let choices = [(f.title(), f == a.debug.queries, DebugDo.Queries { filter: f }) for f in [QueryFilter.All, .Active, .Loading, .Prefetch, .Stale, .Inactive, .Error]]
+        pills(mut v, l, "filter", room, choices)
+        search_field(mut v, l, "find", "Filter by key", a.debug.find, 0.0, .DebugFind)
+    }
+    rule(mut v, "r", l.border)
+    let words = std.text.ascii_lower_str(a.debug.find.trim())
+    v.scroll("devtools-cache", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("in", ui.Box { w: .Fill }) { mut v =>
+            let shown: u64 = 0
+            for x in all {
+                if !a.debug.queries.takes(x) || !words.is_empty() && !std.text.ascii_lower_str(x.key).contains(words) { continue }
+                shown += 1
+                query_row(a, l, x, mut v)
+            }
+            if shown == 0 { nothing(mut v, l, if all.len() == 0 { "The cache is empty" } else { "No query matches" }) }
+        }
+    }
+}
+
+priv fn query_row(a: App, l: Look, x: patch.QueryInspect, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let open = a.is_open(pick_key(x.key))
+    let (words, h) = state_words(x, a.now_ms)
+    let (ink, _) = hue_colors(l, h)
+    v.col(x.key, ui.Box { style: v.style(ui.Style { bg: .Some(if open { l.subtle } else { ui.Color.clear() }) }) }) { mut v =>
+        v.row("row", ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.hover) }) }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(ink), radius: 4.0 }) })
+            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.row("one", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    line(mut v, "key", patch.key_title(x.key), mono(12.0), l.fg, .Fill)
+                    if x.duration_ms is .Some(ms) { line(mut v, "took", patch.span(ms), ui.Font { tabular_digits: true, ..regular(11.0) }, l.muted, .Hug) }
+                }
+                v.row("two", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    badge(mut v, l, "state", words, h)
+                    badge(mut v, l, "origin", std.text.ascii_upper_str(x.origin.title()), if x.origin == .Foreground { .Quiet } else { .Ahead })
+                    line(mut v, "about", if x.error_msg.is_empty() { x.answer_summary } else { x.error_msg }, regular(11.0), l.muted, .Fill)
+                }
+            }
+            icon(mut v, if open { .ChevronDown } else { .ChevronRight }, 12.0, l.muted)
+        }
+        on_act(mut v, .Debug { act: .Pick { key: x.key.clone() } })
+        v.describe_click_label(patch.key_title(x.key))
+        if open { query_card(a, l, x, mut v) }
+        rule(mut v, "r", l.soft)
+    }
+}
+
+/// Everything about one question, and what can be done to it.
+priv fn query_card(a: App, l: Look, x: patch.QueryInspect, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("card", ui.Box { gap: 4.0, pad: ui.Insets { left: 28.0, right: 12.0, top: 2.0, bottom: 12.0, specified: true } }) { mut v =>
+        note_line(mut v, l, "Key", x.key.replace("\n", " "), l.fg)
+        if !x.answer_summary.is_empty() { note_line(mut v, l, "Answer", x.answer_summary, l.fg) }
+        if !x.error_msg.is_empty() { note_line(mut v, l, "Error", x.error_msg, l.danger) }
+        note_line(mut v, l, "Fetched", if x.fetched_at_ms is .Some(at) { "${patch.span(a.now_ms.saturating_sub(at))} ago" } else if x.is_invalidated { "Invalidated" } else { "Never" }, l.fg)
+        if x.duration_ms is .Some(ms) { note_line(mut v, l, if x.state is .Fetching | .Prefetching { "Out for" } else { "Took" }, patch.span(ms), l.fg) }
+        note_line(mut v, l, "staleTime", if x.stale_time_ms == 0 { "0: every visit refetches" } else { patch.span(x.stale_time_ms) }, l.fg)
+        note_line(mut v, l, "Validated", if x.validated_epoch == 0 { "In no epoch yet (now ${a.visit_epoch})" } else { "In epoch ${x.validated_epoch} (now ${a.visit_epoch})" }, l.fg)
+        if x.state is .Inactive { gc_in_ms } { note_line(mut v, l, "Unused", "${patch.span(a.now_ms.saturating_sub(x.unused_since_ms ?? a.now_ms))}, evicted in ${patch.span(gc_in_ms)}", l.fg) }
+        else { note_line(mut v, l, "Used", if x.is_active { "By this page" } else { "Not by this page" }, l.fg) }
+        v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+        v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+            let is_out = x.state is .Fetching
+            small_button(mut v, l, "refetch", "Refetch", x.can_refetch && !is_out, .Refetch { key: x.key.clone() })
+            small_button(mut v, l, "invalidate", "Invalidate", x.has_answer && !x.is_invalidated && !is_out, .Invalidate { key: x.key.clone() })
+            small_button(mut v, l, "evict", "Evict", true, .Evict { key: x.key.clone() })
+        }
+    }
+}
+
+priv fn prefetch_tab(a: App, l: Look, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let x = a.debug.xray
+    v.scroll("devtools-prefetch", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("in", ui.Box { w: .Fill }) { mut v =>
+            v.col("live", ui.Box { gap: 6.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                let (words, h) = a.prefetch_activity()
+                note_line(mut v, l, "Mode", a.prefetch_mode.title(), l.fg)
+                note_line(mut v, l, "Now", words, if h == .Quiet { l.fg } else { hue_colors(l, h).0 })
+                aim(a, l, "Pointer", x.pointer, a.prefetcher.pointer_dwell(a.now_ms), mut v)
+                aim(a, l, "Keyboard", x.keyboard, a.prefetcher.keyboard_dwell(a.now_ms), mut v)
+                note_line(mut v, l, "Scroll", "y=${std.num.max(a.scrolled, 0.0).to_u64()}px · ${if a.prefetcher.settling_ms(a.now_ms) is .Some(ms) { "Settling $ms/$SCROLL_SETTLE_MS ms" } else { "Settled" }}", l.fg)
+                note_line(mut v, l, "Overlay", if a.menu == .None { "None" } else if a.prefetch_mode == .Viewport { "Menu open: links under it wait" } else { "Menu open" }, l.fg)
+                note_line(mut v, l, "Budget", "${a.prefetcher.spent()} / $MAX_BULK_COST requests · ${a.prefetcher.done_count()} / $MAX_RENDER_PREFETCH_PAGES pages${if a.prefetch_mode == .Hover { " (hover isn't limited)" } else { "" }}", l.fg)
+                note_line(mut v, l, "In line", "${patch.plural(a.prefetcher.waiting.len(), "page", "pages")}, ${patch.plural(a.store.stats(a.now_ms).queued, "query", "queries")}", l.fg)
+            }
+            v.row("links", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
+                let seen: u64 = 0
+                for f in x.links { if f.visible { seen += 1 } }
+                line(mut v, "n", "${patch.plural(x.links.len(), "linked page", "linked pages")}, $seen visible", bold(12.0), l.fg, .Fill)
+            }
+            if x.links.len() == 0 { nothing(mut v, l, "This page links to no other page of Patch") }
+            for i in 0..x.links.len() {
+                rule(mut v, "r$i", l.soft)
+                target_row(l, i, a.inspect_target(x.links[i]), mut v)
+            }
+        }
+    }
+}
+
+/// What the pointer or the keyboard is on, and how long it has to stay there.
+priv fn aim(a: App, l: Look, name: str, at: Spot, on: Option<Dwell>, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let .Some(page) = at.page else { note_line(mut v, l, name, if at.id.is_none() { "Nothing" } else { "Not on a page link" }, l.muted); return }
+    let label = page_label(page, a.page.repo())
+    let .Some(d) = on else { note_line(mut v, l, name, "$label · only counts on hover", l.fg); return }
+    note_line(mut v, l, name, "$label · ${if d.is_done { "Fired ✓" } else { "${d.ms} / $HOVER_INTENT_MS ms" }}", l.fg)
+    v.row("$name bar", ui.Box { h: .Fixed(3.0), pad: ui.Insets { left: 92.0, right: 0.0, top: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        let part = if d.is_done { 1.0 } else { d.ms.to_f32() / HOVER_INTENT_MS.to_f32() }
+        v.row("track", ui.Box { w: .Fixed(120.0), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(l.counter), radius: 1.5 }) }) { mut v =>
+            v.rect("done", ui.Box { w: .Fixed(120.0 * part), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(if d.is_done { l.success } else { l.done }), radius: 1.5 }) })
+        }
+    }
+}
+
+priv fn target_row(l: Look, i: u64, t: TargetInspect, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row_at("link", i, ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            line(mut v, "label", if t.times > 1 { "${t.label} ×${t.times}" } else { t.label }, mono(12.0), l.fg, .Fill)
+            v.row("two", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                badge(mut v, l, "status", t.status, t.hue)
+                line(mut v, "about", "${if t.visible { "Visible" } else { "Off-screen" }} · ${if t.cost == 0 { "nothing to ask" } else { patch.plural(t.cost, "req", "reqs") }}", regular(11.0), l.muted, .Fill)
+            }
+        }
+        small_button(mut v, l, "load", "Prefetch", t.cost > 0, .Load { page: t.page.clone() })
+    }
+}
+
+priv fn kind_hue(k: patch.EventKind) -> Hue { match k { .Nav | .Gc => .Quiet, .Cache => .Good, .Network => .Busy, .Prefetch => .Ahead, .Focus => .Wait } }
+
+priv fn events_tab(a: App, l: Look, room: f32, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.col("tools", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        let choices: Vec<(str, bool, DebugDo)> = [("All", a.debug.events is .None, .Events { only: .None })]
+        for k in [patch.EventKind.Nav, .Cache, .Network, .Prefetch, .Focus, .Gc] { choices.push((k.title(), a.debug.events == .Some(k), .Events { only: .Some(k) })) }
+        pills(mut v, l, "filter", room, choices)
+        v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+            small_button(mut v, l, "wipe", "Clear", a.store.log_len() > 0, .ClearLog)
+            small_button(mut v, l, "copy", "Copy", a.store.log_len() > 0, .Copy { events_only: true })
+        }
+    }
+    rule(mut v, "r", l.border)
+    v.scroll("devtools-events", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("in", ui.Box { w: .Fill }) { mut v =>
+            let shown: u64 = 0
+            for e in a.store.events() {
+                if a.debug.events is .Some(only) && !is_kind(e, only) { continue }
+                log_row(a, l, shown, e, mut v)
+                shown += 1
+            }
+            if shown == 0 { nothing(mut v, l, "No events") }
+        }
+    }
+}
+
+priv fn log_row(a: App, l: Look, i: u64, e: patch.StoreEvent, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    v.row_at("event", i, ui.Box { gap: 8.0, align: .Start, pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
+        v.col("when", ui.Box { w: .Fixed(52.0), h: .Fixed(18.0), justify: .Center }) { mut v => line(mut v, "t", stamp(a, e.at_ms), ui.Font { tabular_digits: true, ..regular(11.0) }, l.muted, .Fill) }
+        v.col("kind", ui.Box { w: .Fixed(62.0) }) { mut v => badge(mut v, l, "k", e.kind.title(), if e.is_problem { .Bad } else { kind_hue(e.kind) }) }
+        v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            prose(mut v, "text", e.text, regular(12.0), if e.is_problem { l.danger } else { l.fg })
+            if !e.key.is_empty() { line(mut v, "key", patch.key_title(e.key), mono(11.0), l.muted, .Fill) }
+        }
+    }
+    rule(mut v, "er$i", l.soft)
+}

@@ -2,14 +2,15 @@
 ///
 /// `patch-gui [owner/name | address]` opens there. `--auto`, `--light` and `--dark` pick a
 /// theme for this time only, and `--shot FILE` saves a picture of the page once it has loaded, then
-/// quits.
+/// quits. The inspector is open unless there is a picture to take; `--debug` puts it in that too, and
+/// `--debug-tab cache|prefetch|events` opens it at one of its tabs.
 namespace patch_gui
 
-pub struct Flags { page: patch.Page, theme: ThemeMode, shot: str, w: f32, h: f32, down: f32, flips: Vec<str>, split: bool, menu: Menu }
+pub struct Flags { page: patch.Page, theme: ThemeMode, shot: str, w: f32, h: f32, down: f32, flips: Vec<str>, split: bool, menu: Menu, debug: bool, debug_tab: DebugTab }
 
 /// `kept` is the theme that was chosen before.
 pub fn read_flags(args: Vec<str>, kept: ThemeMode) -> Flags {
-    let f = Flags { page: .Home { search: "" }, theme: kept, shot: "", w: 1280.0, h: 860.0, down: 0.0, flips: [], split: false, menu: .None }
+    let f = Flags { page: .Home { search: "" }, theme: kept, shot: "", w: 1280.0, h: 860.0, down: 0.0, flips: [], split: false, menu: .None, debug: false, debug_tab: .Cache }
     let i: u64 = 0
     while i < args.len() {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
@@ -18,6 +19,8 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode) -> Flags {
             "--light" => f.theme = .Light
             "--dark" => f.theme = .Dark
             "--split" => f.split = true
+            "--debug" => f.debug = true
+            "--debug-tab" => { f.debug = true; f.debug_tab = if next == "events" { .Events } else if next == "prefetch" { .Prefetch } else { .Cache }; i += 1 }
             "--menu" => { f.menu = if next == "clone" { .Clone } else if next == "app" { .App } else if next == "theme" { .Theme } else if next == "labels" { .Labels } else if next == "assignees" { .Assignees } else { .Refs }; i += 1 }
             "--shot" => { f.shot = next; i += 1 }
             "--down" => { f.down = (std.num.parse_u64(next) ?? 0).to_f32(); i += 1 }
@@ -34,6 +37,7 @@ pub fn read_flags(args: Vec<str>, kept: ThemeMode) -> Flags {
         }
         i += 1
     }
+    if f.shot.is_empty() { f.debug = true }
     f
 }
 
@@ -186,6 +190,8 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     a.w = flags.w
     a.h = flags.h
     a.split = flags.split
+    a.debug_open = flags.debug
+    a.debug.tab = flags.debug_tab
     if flags.menu != .None { a.act(.Pop { menu: flags.menu }) }
     for f in flags.flips { let _ = a.open.insert(f.clone()) }
     let ruler = Ruler.new()
@@ -220,10 +226,12 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 }
                 // The system's theme changes while nothing else happens here.
                 if s.theme_mode == .Auto && flags.shot.is_empty() { sh.every("theme", std.time.seconds(THEME_EVERY_S), .Tick) }
+                // Ages and countdowns move while nothing else does. It only draws again.
+                if s.debug_open && flags.shot.is_empty() { sh.every("debug", std.time.millis(250), .Tick) }
                 if s.is_live() { sh.every("live", std.time.seconds(5), .Poll) }
             },
             { _, s, mut v =>
-                if s.prefetch_mode == .None || !ahead_of_time { provide { Pictures.Loaded(s.pictures, wishes), NoTargets } { draw(s, mut v) } }
+                if !s.debug_open && (s.prefetch_mode == .None || !ahead_of_time) { provide { Pictures.Loaded(s.pictures, wishes), NoTargets } { draw(s, mut v) } }
                 else { provide { Pictures.Loaded(s.pictures, wishes), Targets.Noted(s.page, s.visit, links) } { draw(s, mut v) } }
             },
             { mut s, move act, mut c => s.now = now(); s.now_ms = now_ms(); s.step(move act, mut c) })
@@ -299,11 +307,12 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         if !flags.shot.is_empty() && quiet == 1 && flags.down > 0.0 { scroll_to(mut r, a.visit, flags.down); flags.down = 0.0; changed = true }
         if measure(mut r, mut a) { changed = true }
         // Last, when it is known how far the page is scrolled and what it still waits for.
+        frame.read(links)
         if ahead_of_time {
-            frame.read(links)
             look_ahead(mut r, mut a, frame)
             for q in move a.store.take_prefetch_jobs(a.now_ms) { let _ = ahead.try_send(move q) }
         }
+        if a.debug_open && watch(mut r, mut a, frame) { changed = true }
         let now_at = caret_in(mut r, a)
         if now_at != caret {
             caret = now_at
@@ -344,6 +353,19 @@ priv fn look_ahead(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, frame: Tar
         a.look_ahead(frame, lw.session.scene)
         r.restore_slot(ix, move lw)
     }
+}
+
+/// Learns what the inspector shows of the window. True when that is something else than before.
+priv fn watch(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, frame: Targets.Frame) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let is_new = false
+    if move (r.take_slot(ix)) is .Some(lw) {
+        let now = frame.xray(lw.session.scene)
+        is_new = now != a.debug.xray
+        a.debug.xray = now
+        r.restore_slot(ix, move lw)
+    }
+    is_new
 }
 
 /// Gives the pointer the shape for what is under it.
