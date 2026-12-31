@@ -111,13 +111,25 @@ test "lines are anchored whole, and stretched to their length" {
     assert near(a[2].x, 70.0) && near(a[2].spacing, 5.0) && near(a[2].w, 30.0)
 }
 
+test "a line in several of the window's own faces is no longer than its length" {
+    for mono_first in [false, true] {
+        let (one, two) = if mono_first { ("monospace", "serif") } else { ("serif", "monospace") }
+        // The first two pieces share a face, and only the last has another.
+        let t = texts("<text x=\"100\" y=\"10\" font-family=\"$one\" text-anchor=\"middle\" textLength=\"40\">ab<tspan>cd</tspan><tspan font-family=\"$two\" font-weight=\"bold\">ef</tspan></text>")
+        assert t.len() == 3 && t[0].face == 0 && t[2].face == 0 && near(t[0].length, 40.0)
+        patch_gui.line_up(mut t, [20.0, 20.0, 40.0])
+        assert near(t[0].x, 80.0) && near(t[1].x, 90.0) && near(t[2].x, 100.0) && near(t[2].w, 20.0) && near(t[2].size, 8.0)
+    }
+}
+
 test "a font-family list comes to the first kind of letters Patch knows" {
     assert patch_gui.family_of("SF Mono, Monaco, Consolas, monospace") == .Mono
     assert patch_gui.family_of("Verdana,Geneva,DejaVu Sans,sans-serif") == .Sans
     assert patch_gui.family_of("ui-sans-serif, system-ui") == .Sans
     assert patch_gui.family_of("'Brand Font', Georgia, serif") == .Serif
     assert patch_gui.family_of("serif") == .Serif
-    assert patch_gui.family_of("\"Fira Code\"") == .Mono
+    for name in ["\"Fira Code\"", "FiraCode Nerd Font", "Source Code Pro", "Cascadia Code"] { assert patch_gui.family_of(name) == .Mono }
+    assert patch_gui.family_of("Arial Unicode MS") == .Sans && patch_gui.family_of("Lucida Sans Unicode, monospace") == .Sans
     // One it doesn't know, with nothing after it, is sans.
     assert patch_gui.family_of("Brand Font") == .Sans
 }

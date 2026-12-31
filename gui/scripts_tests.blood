@@ -127,7 +127,7 @@ test "fonts share slots, and each slot is a face that no one else has" {
     let s = fonts()
     let seen: Set<str> = Set.new()
     for f in s.faces {
-        assert f.slot >= 17 && f.slot > patch_gui.ICONS
+        assert f.slot >= patch_gui.SCRIPT_SLOTS && f.slot > patch_gui.ICONS
         assert !seen.contains("${f.family} ${f.real}") && !seen.contains("${f.slot}")
         seen.insert("${f.family} ${f.real}")
         seen.insert("${f.slot}")
@@ -164,7 +164,7 @@ test "without a font for it, text keeps its own face" {
     assert !patch_gui.Scripts.from(patch_gui.read_fonts("Noto Sans CJK SC\t80\t\t0\t0\t/f\tFalse\tTrue\t20-7e 4e2d\n")).knows(.HanSc)
 }
 
-fn units(s: str) -> str { std.text.join([std.text.join([x.0.clone() for x in u], "") for u in patch_gui.line_units([(s.clone(), 17u8)])], "/") }
+fn units(s: str) -> str { std.text.join([std.text.join([x.0.clone() for x in u], "") for u in patch_gui.line_units([(s.clone(), patch_gui.SCRIPT_SLOTS)])], "/") }
 
 test "lines break between Chinese characters, but not before their punctuation" {
     if !is_linux() { return }
@@ -224,7 +224,7 @@ test "spaces stay as many as they are" {
 
 test "code keeps its columns" {
     if !is_linux() { return }
-    let g = patch_gui.grid_parts([("a = '", ui.FACE_MONO), ("中文", 17), ("'", ui.FACE_MONO)], ui.FACE_MONO)
+    let g = patch_gui.grid_parts([("a = '", ui.FACE_MONO), ("中文", patch_gui.SCRIPT_SLOTS), ("'", ui.FACE_MONO)], ui.FACE_MONO)
     assert g.len() == 4
     assert g[0].col == 0 && g[0].cells == 5 && !g[0].single && g[1].text == "中" && g[1].col == 5 && g[1].cells == 2 && g[1].single && g[2].col == 7 && g[3].col == 9
 }
@@ -265,7 +265,7 @@ test "Chinese paragraphs wrap inside their width, every word in one font" {
                 // Runs follow one another and never lie on each other.
                 assert x >= right - 0.5
                 right = x + ww - 4.0
-                if font.face >= 17 { han += 1; assert patch_gui.has_script(text) } else { latin += 1; assert !patch_gui.has_script(text) }
+                if font.face >= patch_gui.SCRIPT_SLOTS { han += 1; assert patch_gui.has_script(text) } else { latin += 1; assert !patch_gui.has_script(text) }
                 all.push(text.replace(" ", ""))
             }
             assert latin > 3 && han > 3 && rows > 2
@@ -307,7 +307,7 @@ test "headings, lists, tables and code all have the fonts" {
 /// Every other script is in the first face for it.
 layer OneFont(): patch_gui.Pictures {
     fn find(_url: str) -> Option<patch_gui.Picture> { .None }
-    fn face(_script: patch_gui.Script, _c: u32, _face: u8) -> u8 { 17 }
+    fn face(_script: patch_gui.Script, _c: u32, _face: u8) -> u8 { patch_gui.SCRIPT_SLOTS }
 }
 
 /// Where the pieces of a line are, or none where it is one text.
@@ -334,9 +334,9 @@ test "this system's fonts have the letters they are chosen for" {
         let s = patch_gui.find_scripts()
         // Nothing to look at without Fontconfig, or without fonts.
         for x in [(patch_gui.Script.HanSc, 0x4E2Du32), (.Japanese, 0x3042), (.Korean, 0xAC00), (.Devanagari, 0x0915), (.Thai, 0x0E01), (.Arabic, 0x0628), (.Hebrew, 0x05D0)] {
-            for face in [ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, ui.FACE_MONO] { assert (s.face(x.0, x.1, face) >= 17) == s.knows(x.0) }
+            for face in [ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD, ui.FACE_MONO] { assert (s.face(x.0, x.1, face) >= patch_gui.SCRIPT_SLOTS) == s.knows(x.0) }
         }
-        for f in s.faces { assert f.slot >= 17 && !f.spec.is_empty() && f.weight <= 3 }
+        for f in s.faces { assert f.slot >= patch_gui.SCRIPT_SLOTS && !f.spec.is_empty() && f.weight <= 3 }
     }
 }
 
@@ -345,7 +345,7 @@ test "a badge in Chinese is drawn in more than one font, on one line" {
     let .Some(art) = patch_gui.decode(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"20\"><text x=\"50\" y=\"14\" text-anchor=\"middle\" font-size=\"11\" textLength=\"40\">v2 中文版</text></svg>")) else { assert false; return }
     let t = art.texts.clone()
     patch_gui.cut_scripts(mut t, fonts())
-    assert t.len() == 2 && t[0].text == "v2 " && t[0].face == 0 && t[1].text == "中文版" && t[1].face >= 17 && t[1].joins
+    assert t.len() == 2 && t[0].text == "v2 " && t[0].face == 0 && t[1].text == "中文版" && t[1].face >= patch_gui.SCRIPT_SLOTS && t[1].joins
     // Together they are no longer than what they were made for.
     patch_gui.line_up(mut t, [20.0, 60.0])
     assert std.f32.abs(t[0].x - 30.0) < 0.1 && std.f32.abs(t[1].x - 40.0) < 0.1 && std.f32.abs(t[1].w - 30.0) < 0.1

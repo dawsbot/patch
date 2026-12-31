@@ -21,14 +21,22 @@ pub struct Art {
     pub gif: Option<Gif> = .None
 }
 
+/// A picture for a painter to make: the one at `url`, or with `svg` a drawing of that text. `gen` is as in `Art`.
+pub struct Order { pub url: str, pub gen: u64, pub svg: Option<str> = .None }
+
 /// The largest side kept, in pixels.
 priv const MOST: u32 = 1400
 
 /// One worker; `dir` is where it keeps avatars. Unless `animate`, everything stands still. An address that can't be shown comes back empty, so it isn't asked for again.
-pub fn paint_worker(dir: str, animate: bool, jobs: std.sync.Channel<(str, u64)>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
+pub fn paint_worker(dir: str, animate: bool, jobs: std.sync.Channel<Order>, out: std.sync.Channel<Art>) needs { patch.GitHub, std.sys.Fs, std.sys.Clock } {
     while (try jobs.recv()).ok() is .Some(job) {
-        let (url, gen) = move job
+        let Order { url, gen, svg } = move job
         let art = Art { url: url.clone(), gen }
+        if svg is .Some(text) {
+            if still(std.bytes.of_str(text)) is .Some(got) { art = Art { url, gen, ..got } }
+            let _ = out.send(move art)
+            continue
+        }
         if url.starts_with(EMOJI) {
             if emoji_art(url[EMOJI.len()..url.len()].clone()) is .Some(got) { art = Art { url, gen, ..got } }
             let _ = out.send(move art)

@@ -157,7 +157,7 @@ priv fn run(flags: Flags, icons: str, gh: str, env: Vec<(str, str)>, access: Acc
     defer std.sync.Channel.release(move links)
     let wishes = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move wishes)
-    let wanted = std.sync.Channel.new<(str, u64)>(0)
+    let wanted = std.sync.Channel.new<Order>(0)
     defer std.sync.Channel.release(move wanted)
     let art = std.sync.Channel.new<Art>(PICTURES_WAITING)
     defer std.sync.Channel.release(move art)
@@ -268,7 +268,7 @@ priv fn hydrate_disk(mut a: App, disk: patch.DiskCache) -> bool needs { std.sys.
 /// The window's own thread: draw, take what has arrived, ask for what is missing.
 priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: PrefetchMode, cache_dir: str, jobs: std.sync.Channel<(patch.Query, u64)>, landed: std.sync.Channel<patch.Landed>,
     ahead: std.sync.Channel<(patch.Query, u64)>, links: std.sync.Channel<Targets.Note>, wishes: std.sync.Channel<str>,
-    wanted: std.sync.Channel<(str, u64)>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
+    wanted: std.sync.Channel<Order>, art: std.sync.Channel<Art>, ask_update: std.sync.Channel<()>, news: std.sync.Channel<patch.UpdateStatus>,
     errands: std.sync.Channel<Errand>, reports: std.sync.Channel<Report>, themes: std.sync.Channel<bool>, watch_themes: std.sync.Channel<bool>,
     access: Access, auth: patch.AuthOverride, auth_req: std.sync.Channel<AuthReq>, auth_res: std.sync.Channel<AuthRes>) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     // A picture of a page asks for that page and nothing else, without touching the persistent cache.
@@ -415,7 +415,9 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
         sync_disk(mut a, mut disk, account)
         disk.flush()
         while move (wishes.try_recv()) is .Ok(url) {
-            if asked.insert(url.clone()) { let _ = wanted.try_send((url, a.store.account_gen)); painting += 1 }
+            if asked.contains(url) { continue }
+            let .Some(order) = a.order(url) else { continue }
+            if asked.insert(url) { let _ = wanted.try_send(move order); painting += 1 }
         }
         // The window has room for 256 pictures, so a new page starts without the old ones.
         if a.visit != visit && painting == 0 && a.pictures.len() > PICTURES {
@@ -458,6 +460,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
                 .Restart => if going {
                     if patch.relaunch(a.page.url()) { going = false } else { a.restart_failed = true; changed = true }
                 }
+                .AskAgain { url } => { let _ = asked.remove(url); changed = true }
                 .Top { offset } => { scroll_to(mut r, a.visit, offset); changed = true }
                 .Reveal { id } => { reveal(mut r, a.visit, id); changed = true }
                 .RefreshAuth => {
@@ -565,7 +568,7 @@ pub fn drop_pictures(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App, mut aske
 /// what the last frame wished for. Comes before `change_account`, which lets go of the errands. Returns how
 /// many pictures workers had yet to start on.
 priv fn drop_queued(mut a: App, jobs: std.sync.Channel<(patch.Query, u64)>, ahead: std.sync.Channel<(patch.Query, u64)>, links: std.sync.Channel<Targets.Note>, wishes: std.sync.Channel<str>,
-    wanted: std.sync.Channel<(str, u64)>, errands: std.sync.Channel<Errand>) -> u64 {
+    wanted: std.sync.Channel<Order>, errands: std.sync.Channel<Errand>) -> u64 {
     while move (jobs.try_recv()) is .Ok(_) {}
     while move (ahead.try_recv()) is .Ok(_) {}
     while move (links.try_recv()) is .Ok(_) {}

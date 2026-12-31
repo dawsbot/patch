@@ -257,9 +257,9 @@ test "a painter lets GIFs move, but no avatars, and nothing for a picture of a p
         let .Ok(dir) = try std.r#test.TempDir.with_prefix("patch-anim") else { assert false; return }
         let bytes = small(30, 50, .Some(0))
         for x in [(ASSET, true, true), (ASSET, false, false), ("https://avatars.githubusercontent.com/u/1", true, false)] {
-            let jobs = std.sync.Channel.new<(str, u64)>(0)
+            let jobs = std.sync.Channel.new<patch_gui.Order>(0)
             let out = std.sync.Channel.new<patch_gui.Art>(0)
-            let _ = jobs.try_send((x.0.clone(), 7))
+            let _ = jobs.try_send(patch_gui.Order { url: x.0.clone(), gen: 7 })
             jobs.close()
             provide { Hub(bytes.clone()) } { patch_gui.paint_worker(dir.path(), x.1, jobs, out) }
             assert out.try_recv() is .Ok(a) && a.url == x.0 && a.gen == 7 && a.w == 1 && is_all(a.rgba, RED) && a.gif.is_some() == x.2

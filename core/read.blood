@@ -496,6 +496,7 @@ priv fn read_blob(body: [u8], path: str) -> Blob {
     let look = if size > 8000 { 8000 } else { size }
     for i in 0..look { if body[i] == 0 { return Blob { size, lines: [], is_binary: true } } }
     let lines = highlight(std.text.from_utf8_lossy(body), path)
-    if lines.len() > MAX_LINES { lines.truncate(MAX_LINES) }
-    Blob { size, lines, is_binary: false }
+    let is_cut = lines.len() > MAX_LINES
+    if is_cut { lines.truncate(MAX_LINES) }
+    Blob { size, lines, is_binary: false, hash: std.enc.hex_32(std.crypto.sha256(body)), is_cut }
 }

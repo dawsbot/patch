@@ -33,10 +33,10 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
         let .Blob { blob } = answer else { return }
         let st = frame(mut v, l)
         let as_doc = patch.is_markdown(path) && !a.raw
-        let as_picture = patch.is_svg(path) && !a.raw
+        let is_drawing = patch.is_svg(path) && !blob.is_binary
         v.col("file", ui.Box { style: st }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                if patch.is_markdown(path) || patch.is_svg(path) {
+                if patch.is_markdown(path) || is_drawing {
                     v.row("as", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
                         button(mut v, l, "Preview", .None, "Preview", .None, if a.raw { .Ghost } else { .Small }, .Plain { act: .Raw { on: false } })
                         button(mut v, l, "Code", .None, "Code", .None, if a.raw { .Small } else { .Ghost }, .Plain { act: .Raw { on: true } })
@@ -50,7 +50,7 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
             rule(mut v, "r", l.border)
             if as_doc && !a.laid.contains("page") { waiting(a, l, mut v, .Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 12) }
             else if as_doc { v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") } }
-            else if as_picture { svg_preview(a, l, repo, rev, path, mut v) }
+            else if is_drawing && !a.raw { svg_preview(a, l, drawing_key(repo, rev, path, blob), path, blob.is_cut, mut v) }
             else if blob.is_binary { v.col("bin", ui.Box { align: .Center, pad: ui.Insets.all(48.0) }) { mut v => say(mut v, "This file is binary. Open it on github.com to see or download it.", regular(14.0), l.muted) } }
             else { code_lines(a, l, blob.lines, mut v) }
         }
@@ -58,19 +58,50 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
 }
 
 /// An SVG file drawn, as GitHub shows it: at its own size, or smaller to fit, in the middle.
-priv fn svg_preview(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// One without its end isn't drawn.
+priv fn svg_preview(a: App, l: Look, key: str, path: str, is_cut: bool, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let pad: f32 = 32.0
     v.col("picture", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.all(pad) }) { mut v =>
-        let .Some(p) = Pictures.find(patch.file_url(repo, rev, path)) else { say(mut v, "Loading…", regular(14.0), l.muted); return }
-        if p.w <= 0.0 || p.h <= 0.0 { return }
+        if is_cut || a.is_broken(key) {
+            v.col("failed", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+                say(mut v, "Couldn't render this SVG.", regular(14.0), l.muted)
+                v.row("do", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                    button(mut v, l, "View code", .Some(.Code), "View code", .None, .Plain, .Plain { act: .Raw { on: true } })
+                    button(mut v, l, "Try again", .Some(.Sync), "Try again", .None, .Plain, .Plain { act: .Redraw { url: key.clone() } })
+                }
+            }
+            return
+        }
+        let .Some(p) = Pictures.find(key) else { say(mut v, "Loading…", regular(14.0), l.muted); return }
         let (w, h) = fit_width(p.w, p.h, a.file_w() - pad * 2.0 - 2.0)
-        picture(mut v, p, w, h, path)
+        if w > 0.0 && h > 0.0 { picture(mut v, p, w, h, path) }
     }
 }
 
-/// A `w` by `h` picture's size when it may be at most `room` wide.
+priv const DRAWING: str = "drawing:"
+
+/// What the picture of an SVG file goes by. Another revision of the file has another one, so what is
+/// drawn is always the code that shows.
+pub fn drawing_key(repo: patch.RepoId, rev: str, path: str, blob: patch.Blob) -> str { "$DRAWING${blob.hash} ${patch.file_url(repo, rev, path)}" }
+
+/// What a painter needs for a picture that a frame wished for: for the SVG file on the page its text,
+/// which is there already. None for a revision that has been replaced since.
+pub fn App.order(a: App, url: str) -> Option<Order> {
+    let gen = a.store.account_gen
+    if !url.starts_with(DRAWING) { return .Some(Order { url: url.clone(), gen }) }
+    let .File { repo, rev, path } = a.page else { return .None }
+    let .Some(answer) = a.store.look(.Blob { repo: repo.clone(), rev: rev.clone(), path: path.clone() }) else { return .None }
+    let .Blob { blob } = answer else { return .None }
+    if drawing_key(repo, rev, path, blob) != url { return .None }
+    .Some(Order { url: url.clone(), gen, svg: .Some(whole_text(blob)) })
+}
+
+/// Whether a picture was asked for and can't be shown, rather than being on its way.
+pub fn App.is_broken(a: App, url: str) -> bool { a.pictures.get_view(url) is .Some(p) && p.id.is_none() }
+
+/// A `w` by `h` picture's size when it may be at most `room` wide: nothing where there is no room.
 pub fn fit_width(w: f32, h: f32, room: f32) -> (f32, f32) {
-    if w <= room || room <= 0.0 { (w, h) } else { (room, h * room / w) }
+    if room <= 0.0 { (0.0, 0.0) } else if w <= room { (w, h) } else { (room, h * room / w) }
 }
 
 priv fn whole_text(b: patch.Blob) -> str {

@@ -15,13 +15,76 @@ fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) {
     }
 }
 
+/// GitHub with one file on it.
+layer Hub(move bytes: Vec<u8>): patch.GitHub { fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } { bytes.clone() } }
+
+/// GitHub when nothing may be asked of it.
+layer Offline(): patch.GitHub { fn send(_r: patch.Request) -> Vec<u8> fails { patch.ApiError } { assert false; [] } }
+
+fn query() -> patch.Query { .Blob { repo: repo(), rev: "", path: "logo.svg" } }
+
+/// `logo.svg` arrives from GitHub with this in it.
+fn land(mut a: patch_gui.App, bytes: Vec<u8>) {
+    provide { Hub(bytes.clone()) } {
+        let result: Result<patch.Answer, patch.ApiError> = try query().run()
+        a.land(patch.Landed { key: query().key(), result })
+    }
+}
+
+/// The page of `logo.svg`.
+fn page(bytes: Vec<u8>) -> patch_gui.App {
+    let a = patch_gui.App.new(.File { repo: repo(), rev: "", path: "logo.svg" }, true, 0)
+    land(mut a, bytes)
+    a
+}
+
+fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// What the picture on the page goes by.
+fn key(a: patch_gui.App) -> str {
+    if a.store.look(query()) is .Some(.Blob { blob }) { patch_gui.drawing_key(repo(), "", "logo.svg", blob) } else { "" }
+}
+
+const RED: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"#ff0000\"/></svg>"
+
 /// The page of `logo.svg`, with the picture `size` big when it has loaded.
 fn app(size: Option<(f32, f32)>) -> patch_gui.App {
-    let a = patch_gui.App.new(.File { repo: repo(), rev: "", path: "logo.svg" }, true, 0)
-    let blob = patch.Blob { size: 40, lines: [], is_binary: false }
-    a.store.land(patch.Landed { key: patch.Query.Blob { repo: repo(), rev: "", path: "logo.svg" }.key(), result: .Ok(.Blob { blob }) }, 0)
-    if size is .Some(s) { a.pictures.insert(patch.file_url(repo(), "", "logo.svg"), patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: s.0, h: s.1 }) }
+    let a = page(bytes(RED))
+    if size is .Some(s) { a.pictures.insert(key(a), patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: s.0, h: s.1 }) }
     a
+}
+
+/// What a painter makes of the picture on the page, without asking GitHub.
+fn painted(a: patch_gui.App) -> patch_gui.Art needs { std.sys.Fs, std.sys.Clock } {
+    let jobs = std.sync.Channel.new<patch_gui.Order>(0)
+    let out = std.sync.Channel.new<patch_gui.Art>(0)
+    if a.order(key(a)) is .Some(o) { let _ = jobs.try_send(o) }
+    jobs.close()
+    provide { Offline() } { patch_gui.paint_worker("", true, jobs, out) }
+    let art = patch_gui.Art {}
+    if move (out.try_recv()) is .Ok(x) { art = move x }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move out)
+    art
+}
+
+/// The page once a painter couldn't make anything of `source`.
+fn broken(source: str) -> patch_gui.App needs { std.sys.Fs, std.sys.Clock } {
+    let a = page(bytes(source))
+    let art = painted(a)
+    assert art.url == key(a) && art.w == 0
+    a.show(art.url, patch_gui.Picture { id: ui.ImageId.none(), w: 0.0, h: 0.0 })
+    a
+}
+
+fn file_box() -> ui.Id { ui.key("root").child("beside").child("main").child("file") }
+
+/// Whether something is there once `a` is drawn.
+fn has(a: patch_gui.App, id: ui.Id) -> bool {
+    let scene = ui.Scene.new<patch_gui.Do>(a.w, a.h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.rect_of(id) is .Some(_)
 }
 
 fn picture_box() -> ui.Id { ui.key("root").child("beside").child("main").child("file").child("picture") }
@@ -58,7 +121,78 @@ test "the code of an SVG file shows its code, not the picture" {
     assert b is .None
 }
 
+test "an SVG that can't be drawn says so, with its code and another try" {
+    provide { std.sys.Host } {
+        for source in ["not a drawing", "", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10000\" height=\"10000\"/>"] {
+            let a = broken(source)
+            let failed = picture_box().child("failed")
+            assert has(a, failed.child("do").child("View code")) && has(a, failed.child("do").child("Try again"))
+            a.act(.Raw { on: true })
+            assert !has(a, picture_box())
+        }
+        // One that is still on its way hasn't failed.
+        assert !has(app(.None), picture_box().child("failed"))
+    }
+}
+
+test "trying an SVG again forgets that it failed, and asks GitHub for the file" {
+    provide { std.sys.Host } {
+        let a = broken("not a drawing")
+        let was = key(a)
+        let _ = a.store.take_jobs()
+        a.act(.Redraw { url: was.clone() })
+        assert a.pictures.len() == 0 && a.chores.len() == 1 && a.chores[0] is .AskAgain { url } && url == was
+        assert [q.key() for q in a.store.take_jobs()].contains(query().key())
+        assert !has(a, picture_box().child("failed"))
+        // One that shows stays.
+        let fine = app(.Some((4.0, 4.0)))
+        fine.act(.Redraw { url: key(fine) })
+        assert fine.pictures.len() == 1 && fine.chores.len() == 0
+    }
+}
+
+test "a binary file that is called an SVG says that it is binary" {
+    let a = page([0x3C, 0, 0x73, 0, 0x76, 0, 0x67, 0])
+    assert has(a, file_box().child("bin")) && !has(a, picture_box()) && !has(a, file_box().child("head").child("as"))
+    assert has(app(.None), file_box().child("head").child("as"))
+}
+
+test "a very long SVG isn't drawn without its end" {
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\">"
+    for _ in 0..20_001u64 { s.push("\n") }
+    s.push("</svg>")
+    let a = page(bytes(s))
+    assert has(a, picture_box().child("failed"))
+    let _ = a.store.take_jobs()
+    a.act(.Redraw { url: key(a) })
+    assert [q.key() for q in a.store.take_jobs()].contains(query().key())
+}
+
+test "an SVG is drawn from the code that shows, before and after a refresh" {
+    provide { std.sys.Host } {
+        let a = page(bytes(RED))
+        let first = key(a)
+        let red = painted(a)
+        assert red.url == first && red.w == 4 && red.rgba[0] == 255 && red.rgba[2] == 0
+        a.show(first, patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: 4.0, h: 4.0 })
+        // The same file again is the same picture.
+        a.act(.Refresh)
+        land(mut a, bytes(RED))
+        assert key(a) == first && has(a, picture_box().child("p"))
+        a.act(.Refresh)
+        land(mut a, bytes(RED.replace("#ff0000", "#0000ff")))
+        assert key(a) != first && !has(a, picture_box().child("p"))
+        // A frame's wish for the revision before comes too late.
+        assert a.order(first) is .None
+        let blue = painted(a)
+        assert blue.url == key(a) && blue.rgba[0] == 0 && blue.rgba[2] == 255
+        // Other pictures still come from their address.
+        assert a.order("https://x.y/z.png") is .Some(o) && o.url == "https://x.y/z.png" && o.svg is .None
+    }
+}
+
 test "fit_width only ever makes a picture smaller" {
+    for room in [0.0f32, -20.0] { assert patch_gui.fit_width(4000.0, 50.0, room) == (0.0, 0.0) }
     assert patch_gui.fit_width(100.0, 50.0, 300.0) == (100.0, 50.0)
     assert patch_gui.fit_width(600.0, 300.0, 300.0) == (300.0, 150.0)
 }

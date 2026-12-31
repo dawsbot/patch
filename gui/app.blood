@@ -35,8 +35,10 @@ pub enum Do {
     Refresh
     Copy { text: str }
     Split { on: bool }
-    /// A Markdown file as code, or as a document.
+    /// A Markdown or SVG file as code, or as a document or picture.
     Raw { on: bool }
+    /// Try a picture again that couldn't be shown, with the page as it is on GitHub by now.
+    Redraw { url: str }
     Sized { w: f32, h: f32 }
     /// The window resized or changed focus.
     Window { w: f32, h: f32, focused: bool }
@@ -89,7 +91,7 @@ pub enum Menu { None, Refs, Clone, State, App, Theme, Assignees, Labels, CloseRe
 pub enum Field { GoTo, Ref, File, Search, Title, Pick }
 
 /// Something only the main loop can do.
-pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth }
+pub enum Chore { Browse { url: str }, Copy { text: str }, Top { offset: f32 }, Reveal { id: ui.Id }, KeepTheme { mode: ThemeMode }, KeepPrefetch { mode: PrefetchMode }, KeepScale { scale: Scale }, CheckUpdate, Restart, Paste { target: PadTarget, seq: u64 }, SwitchAccount { login: str }, RefreshAuth, AskAgain { url: str } }
 
 /// Where each line of a long text starts, in rows, when lines wrap at `cols` columns. One more
 /// entry than there are lines: the last is the total.
@@ -490,6 +492,13 @@ pub fn App.act(mut a: App, move act: Do) {
         .Copy { text } => { a.copied = text.clone(); a.chores.push(.Copy { text }) }
         .Split { on } => { a.split = on; a.rows.clear() }
         .Raw { on } => a.raw = on
+        .Redraw { url } => {
+            if a.is_broken(url) {
+                let _ = a.pictures.remove(url)
+                a.chores.push(.AskAgain { url })
+            }
+            a.act(.Refresh)
+        }
         .Sized { w, h } => { a.w = w; a.h = h; a.settle_pads() }
         .Window { w, h, focused } => a.window_changed(w, h, focused)
         .Tick => {}

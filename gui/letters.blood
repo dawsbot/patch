@@ -307,7 +307,8 @@ priv fn SvgText.near_face(t: SvgText) -> u8 {
 /// What a `font-family` list asks for: the first family in it that Patch knows the kind of.
 pub fn family_of(list: str) -> Family {
     for one in std.text.ascii_lower_str(list).split(",") {
-        let name = one.trim().replace("\"", "").replace("'", "")
+        // "Arial Unicode MS" isn't a font for code.
+        let name = one.trim().replace("\"", "").replace("'", "").replace("unicode", "")
         if has_any(name, ["mono", "consolas", "menlo", "monaco", "courier", "code", "inconsolata", "hack"]) { return .Mono }
         if name.contains("sans") || has_any(name, ["system-ui", "apple-system", "blinkmacsystemfont", "segoe", "arial", "helvetica", "verdana", "geneva", "tahoma", "trebuchet", "roboto", "inter", "ubuntu", "cantarell"]) { return .Sans }
         if name.contains("serif") || has_any(name, ["times", "georgia", "garamond", "palatino", "cambria", "baskerville", "didot", "charter", "book antiqua"]) { return .Serif }
@@ -363,8 +364,10 @@ pub fn line_up(mut texts: Vec<SvgText>, natural: Vec<f32>) {
         let end = i + 1
         while end < texts.len() && texts[end].joins { end += 1 }
         let all: f32 = 0.0
+        let is_mixed = false
+        for k in (i + 1)..end { if texts[k].font(1.0).face != texts[i].font(1.0).face { is_mixed = true } }
         // Pieces of several faces can't be spaced out to a length, but they mustn't be longer.
-        if texts[i].length > 0.0 && end > i + 1 && texts[i + 1].face != texts[i].face {
+        if texts[i].length > 0.0 && is_mixed {
             let sum: f32 = 0.0
             for k in i..end { sum += wide[k] + (if k > i { texts[k].x } else { 0.0 }) }
             let by = if sum > texts[i].length { texts[i].length / sum } else { 1.0 }

@@ -423,8 +423,9 @@ pub struct Artifact { pub name: str, pub size: u64, pub expired: bool }
 
 pub struct Annotation { pub is_error: bool, pub is_warning: bool, pub title: str, pub text: str, pub path: str, pub line: u64, pub job: str }
 
-/// A file as text, or why it can't be shown as text.
-pub struct Blob { pub size: u64, pub lines: Vec<CodeLine>, pub is_binary: bool }
+/// A file as text, or why it can't be shown as text. `hash` is of the text as GitHub sent it, so it
+/// tells two revisions apart, and `is_cut` says that `lines` leaves out the end of a very long one.
+pub struct Blob { pub size: u64, pub lines: Vec<CodeLine>, pub is_binary: bool, pub hash: str = "", pub is_cut: bool = false }
 
 /// Reads `d73a4a`, with or without its `#`.
 pub fn color_of(hex: str) -> u32 {
