@@ -49,7 +49,13 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
             rule(mut v, "r", l.border)
             if as_doc && !a.laid.contains("page") { waiting(a, l, mut v, .Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 12) }
             else if as_doc { v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") } }
-            else if blob.is_binary { v.col("bin", ui.Box { align: .Center, pad: ui.Insets.all(48.0) }) { mut v => say(mut v, "This file is binary. Open it on github.com to see or download it.", regular(14.0), l.muted) } }
+            else if blob.is_binary { v.col("bin", ui.Box { align: .Center, pad: ui.Insets.all(48.0) }) { mut v =>
+                v.row("say", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                    say(mut v, "This file is binary. ", regular(14.0), l.muted)
+                    link(mut v, "gh", "Open it on github.com", regular(14.0), l.accent, l.accent, .Hug, .Web { url: "https://github.com/${repo.slug()}/blob/${if rev.is_empty() { "HEAD" } else { patch.encoded(rev) }}/${patch.encoded(path)}" })
+                    say(mut v, " to see or download it.", regular(14.0), l.muted)
+                }
+            } }
             else { code_lines(a, l, blob.lines, mut v) }
         }
     }
