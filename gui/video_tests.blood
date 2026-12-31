@@ -123,7 +123,10 @@ test "a video stands where its paragraph does" {
     }
 }
 
-fn waits(html: str) -> bool needs { ui.WindowHost } { if open(html, 700.0).a.laid.get_view("page") is .Some(l) { l.has_images } else { false } }
+fn waits(html: str) -> bool needs { ui.WindowHost } {
+    let d = open(html, 700.0)
+    if d.a.laid.get_view("page") is .Some(l) { l.has_images } else { false }
+}
 
 test "only a video with a poster waits for a picture" {
     provide { ui.WindowHost } {
