@@ -5,6 +5,11 @@ namespace patch_gui
 @derive(Copy, Eq, Show)
 pub enum Anchor { Start, Middle, End }
 
+/// The kind of letters a `font-family` asks for. Patch has a font of each kind, at five weights
+/// (sans also light); a family it doesn't have falls back to the next one in the list, then sans.
+@derive(Copy, Eq, Show)
+pub enum Family { Sans, Serif, Mono }
+
 /// One piece of text in one look. Lengths are in the units of the drawing's `viewBox`.
 pub struct SvgText {
     pub text: str
@@ -15,8 +20,9 @@ pub struct SvgText {
     pub anchor: Anchor
     pub joins: bool
     pub size: f32
-    pub heavy: bool
-    pub mono: bool
+    /// The CSS weight, 100 to 900: 400 is normal and 700 bold.
+    pub weight: u16
+    pub family: Family
     pub color: u32
     pub alpha: f32
     /// The width it is stretched or squeezed to, or 0 for its own.
@@ -48,8 +54,8 @@ priv struct Brush {
     color: u32 = 0
     alpha: f64 = 1.0
     size: f64 = 16.0
-    heavy: bool = false
-    mono: bool = false
+    weight: u16 = 400
+    family: Family = Family.Sans
     anchor: Anchor = Anchor.Start
     /// How far below the given point the baseline is, in font sizes.
     drop: f64 = 0.0
@@ -166,11 +172,14 @@ priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str, grads: Map<str, u3
         "opacity" => { if length(v, 0.0, 1.0) is .Some(n) { b.alpha = outer.alpha * std.num.clamp(n, 0.0, 1.0) } }
         "font-size" => { if length(v, outer.size, outer.size) is .Some(n) { b.size = n } }
         "font-weight" => {
-            if low == "bold" || low == "bolder" { b.heavy = true }
-            else if low == "normal" || low == "lighter" { b.heavy = false }
-            else if length(low, 0.0, 0.0) is .Some(n) { b.heavy = n >= 600.0 }
+            if low == "bold" { b.weight = 700 }
+            else if low == "normal" { b.weight = 400 }
+            // As CSS has them: a step heavier or lighter than the text around.
+            else if low == "bolder" { b.weight = if outer.weight < 350 { 400 } else if outer.weight < 550 { 700 } else { 900 } }
+            else if low == "lighter" { b.weight = if outer.weight < 550 { 100 } else if outer.weight < 750 { 400 } else { 700 } }
+            else if length(low, 0.0, 0.0) is .Some(n) { if n >= 1.0 && n <= 1000.0 { b.weight = n.to_u64().to_u16() } }
         }
-        "font-family" => b.mono = low.contains("mono") || low.contains("consolas") || low.contains("menlo") || low.contains("courier")
+        "font-family" => b.family = family_of(low)
         "text-anchor" => match low { "start" => b.anchor = .Start, "middle" => b.anchor = .Middle, "end" => b.anchor = .End, _ => {} }
         "dominant-baseline" | "alignment-baseline" => match low {
             "central" => b.drop = 0.35
@@ -278,7 +287,7 @@ priv fn put_text(mut out: Vec<SvgText>, mut total_bytes: u64, mut at: Pencil, b:
     let p = b.tf.apply(at.x + at.dx, at.y)
     out.push(SvgText {
         text, x: (if at.fresh { p.x } else { at.dx * sx }).to_f32(), y: (p.y + b.drop * b.size * sy).to_f32(), anchor: b.anchor, joins: !at.fresh,
-        size: (b.size * sy).to_f32(), heavy: b.heavy, mono: b.mono, color: b.fill, alpha: alpha.to_f32(), length: (at.length * sx).to_f32(),
+        size: (b.size * sy).to_f32(), weight: b.weight, family: b.family, color: b.fill, alpha: alpha.to_f32(), length: (at.length * sx).to_f32(),
     })
     at.fresh = false
     at.dx = 0.0
@@ -286,8 +295,29 @@ priv fn put_text(mut out: Vec<SvgText>, mut total_bytes: u64, mut at: Pencil, b:
 }
 
 pub fn SvgText.font(t: SvgText, size: f32) -> ui.Font {
-    let f = if t.mono { mono(size) } else if t.heavy { bold(size) } else { regular(size) }
+    let f = ui.Font.sized(size, svg_face(t.family, t.weight))
     if t.face == 0 { f } else { ui.Font { face: t.face, ..f } }
+}
+
+/// The window's own face nearest to the text's: what a script's font is chosen to look like.
+priv fn SvgText.near_face(t: SvgText) -> u8 {
+    if t.family == .Mono { ui.FACE_MONO } else { svg_face(.Sans, t.weight) }
+}
+
+/// What a `font-family` list asks for: the first family in it that Patch knows the kind of.
+pub fn family_of(list: str) -> Family {
+    for one in std.text.ascii_lower_str(list).split(",") {
+        let name = one.trim().replace("\"", "").replace("'", "")
+        if has_any(name, ["mono", "consolas", "menlo", "monaco", "courier", "code", "inconsolata", "hack"]) { return .Mono }
+        if name.contains("sans") || has_any(name, ["system-ui", "apple-system", "blinkmacsystemfont", "segoe", "arial", "helvetica", "verdana", "geneva", "tahoma", "trebuchet", "roboto", "inter", "ubuntu", "cantarell"]) { return .Sans }
+        if name.contains("serif") || has_any(name, ["times", "georgia", "garamond", "palatino", "cambria", "baskerville", "didot", "charter", "book antiqua"]) { return .Serif }
+    }
+    .Sans
+}
+
+priv fn has_any(name: str, words: Vec<str>) -> bool {
+    for w in words { if name.contains(w) { return true } }
+    false
 }
 
 /// Cuts the pieces where their script changes. What was cut off joins the piece before it.
@@ -297,7 +327,7 @@ pub fn cut_scripts(mut texts: Vec<SvgText>, scripts: Scripts) {
     if !any { return }
     let out: Vec<SvgText> = []
     for t in move std.mem.take(mut texts) {
-        let parts = face_spans(t.text, t.font(1.0).face, Lean.of(t.text), { script, c, face => scripts.face(script, c, face) })
+        let parts = face_spans(t.text, t.near_face(), Lean.of(t.text), { script, c, face => scripts.face(script, c, face) })
         for i in 0..parts.len() {
             let one = t.clone()
             one.text = parts[i].0.clone()

@@ -115,6 +115,37 @@ pub fn Look.tone(l: Look, t: syntax.Tone) -> ui.Color {
 
 /// The face the icon font is loaded in.
 pub const ICONS: u8 = ui.FACE_USER
+/// Faces for text in SVG pictures that the window has none of: monospace heavier than regular,
+/// and serif. The window's own faces serve sans, light to bold, and regular monospace.
+pub const MONO_MEDIUM: u8 = ICONS + 1
+pub const MONO_SEMIBOLD: u8 = ICONS + 2
+pub const MONO_BOLD: u8 = ICONS + 3
+pub const SERIF: u8 = ICONS + 4
+pub const SERIF_MEDIUM: u8 = ICONS + 5
+pub const SERIF_SEMIBOLD: u8 = ICONS + 6
+pub const SERIF_BOLD: u8 = ICONS + 7
+
+/// The fonts behind those faces on this system, as (face, family, weight). The weight is the
+/// toolkit's: 0 regular, 1 medium, 2 semibold, 3 bold.
+pub fn svg_fonts(macos: bool, windows: bool) -> Vec<(u8, str, u8)> {
+    let mono = if macos { "Menlo" } else if windows { "Consolas" } else { "monospace" }
+    let serif = if macos || windows { "Times New Roman" } else { "serif" }
+    [
+        (MONO_MEDIUM, mono.clone(), 1), (MONO_SEMIBOLD, mono.clone(), 2), (MONO_BOLD, mono.clone(), 3),
+        (SERIF, serif.clone(), 0), (SERIF_MEDIUM, serif.clone(), 1), (SERIF_SEMIBOLD, serif.clone(), 2), (SERIF_BOLD, serif.clone(), 3),
+    ]
+}
+
+/// The face for text of `family` at CSS `weight`.
+pub fn svg_face(family: Family, weight: u16) -> u8 {
+    // Light, regular, medium, semibold or bold: CSS's 100 to 900 to the nearest of those.
+    let step: u64 = if weight < 350 { 0 } else if weight < 450 { 1 } else if weight < 550 { 2 } else if weight < 650 { 3 } else { 4 }
+    match family {
+        .Sans => [ui.FACE_LIGHT, ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD][step]
+        .Mono => [ui.FACE_MONO, ui.FACE_MONO, MONO_MEDIUM, MONO_SEMIBOLD, MONO_BOLD][step]
+        .Serif => [SERIF, SERIF, SERIF_MEDIUM, SERIF_SEMIBOLD, SERIF_BOLD][step]
+    }
+}
 
 pub fn regular(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
 pub fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }

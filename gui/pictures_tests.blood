@@ -36,7 +36,7 @@ test "an SVG icon with centered text keeps its box and letter" {
     let t = a.texts[0]
     assert t.text == "P" && t.anchor == .Middle
     assert near(t.x, 32.0) && near(t.y, 32.0 + 0.35 * 32.0) && near(t.size, 32.0)
-    assert t.heavy && !t.mono && t.color == 0xFFFFFF && near(t.alpha, 1.0)
+    assert t.weight == 600 && t.family == .Sans && t.color == 0xFFFFFF && near(t.alpha, 1.0)
 }
 
 test "a large drawing is kept small, in its shape" {
@@ -70,12 +70,12 @@ fn texts(inside: str) -> Vec<patch_gui.SvgText> {
 test "looks come from styles, parents and spans" {
     let g = texts("<g style=\"fill: rgb(1, 2, 3) !important; font: x; font-weight:bold\" fill=\"red\" opacity=\"0.5\"><text x=\"50%\" y=\"10\" font-family=\"ui-monospace, Menlo\" opacity=\".5\">a &amp; b &#x2713;</text></g>")
     assert g.len() == 1 && g[0].text == "a & b ✓" && g[0].color == 0x010203
-    assert g[0].heavy && g[0].mono && near(g[0].alpha, 0.25) && near(g[0].x, 100.0)
+    assert g[0].weight == 700 && g[0].family == .Mono && near(g[0].alpha, 0.25) && near(g[0].x, 100.0)
     let s = texts("<text x=\"10\" y=\"20\" font-size=\"10\" fill=\"white\">\n  one <tspan font-weight=\"700\" dx=\"1em\">two</tspan>three\n  <tspan x=\"10\" dy=\"1.2em\">four</tspan></text>")
     assert s.len() == 4
     assert s[0].text == "one" && !s[0].joins && s[0].color == 0xFFFFFF
-    assert s[1].text == " two" && s[1].joins && s[1].heavy && near(s[1].x, 10.0)
-    assert s[2].text == "three" && s[2].joins && !s[2].heavy
+    assert s[1].text == " two" && s[1].joins && s[1].weight == 700 && near(s[1].x, 10.0)
+    assert s[2].text == "three" && s[2].joins && s[2].weight == 400
     assert s[3].text == "four" && !s[3].joins && near(s[3].x, 10.0) && near(s[3].y, 32.0)
     let m = texts("<g transform=\"translate(10, 20) scale(2)\"><text x=\"5\" y=\"5\" font-size=\"10\" dominant-baseline=\"central\" text-anchor=\"end\"><![CDATA[a<b]]></text></g>")
     assert m.len() == 1 && m[0].text == "a<b" && m[0].anchor == .End
@@ -109,4 +109,39 @@ test "lines are anchored whole, and stretched to their length" {
     patch_gui.line_up(mut a, [20.0, 16.0, 20.0])
     assert near(a[0].x, 80.0) && near(a[1].x, 104.0)
     assert near(a[2].x, 70.0) && near(a[2].spacing, 5.0) && near(a[2].w, 30.0)
+}
+
+test "a font-family list comes to the first kind of letters Patch knows" {
+    assert patch_gui.family_of("SF Mono, Monaco, Consolas, monospace") == .Mono
+    assert patch_gui.family_of("Verdana,Geneva,DejaVu Sans,sans-serif") == .Sans
+    assert patch_gui.family_of("ui-sans-serif, system-ui") == .Sans
+    assert patch_gui.family_of("'Brand Font', Georgia, serif") == .Serif
+    assert patch_gui.family_of("serif") == .Serif
+    assert patch_gui.family_of("\"Fira Code\"") == .Mono
+    // One it doesn't know, with nothing after it, is sans.
+    assert patch_gui.family_of("Brand Font") == .Sans
+}
+
+test "each kind of letters has five weights" {
+    assert [patch_gui.svg_face(.Sans, w) for w in [100u16, 400, 500, 600, 900]] == [ui.FACE_LIGHT, ui.FACE_REGULAR, ui.FACE_MEDIUM, ui.FACE_SEMIBOLD, ui.FACE_BOLD]
+    assert [patch_gui.svg_face(.Mono, w) for w in [300u16, 400, 500, 600, 700]] == [ui.FACE_MONO, ui.FACE_MONO, patch_gui.MONO_MEDIUM, patch_gui.MONO_SEMIBOLD, patch_gui.MONO_BOLD]
+    assert [patch_gui.svg_face(.Serif, w) for w in [400u16, 500, 600, 800]] == [patch_gui.SERIF, patch_gui.SERIF_MEDIUM, patch_gui.SERIF_SEMIBOLD, patch_gui.SERIF_BOLD]
+}
+
+test "the faces for SVG text are their own, before the scripts' and after the icons'" {
+    for macos in [true, false] {
+        for windows in [true, false] {
+            let fonts = patch_gui.svg_fonts(macos, windows)
+            assert fonts.len() == 7
+            for f in fonts { assert f.0 > patch_gui.ICONS && f.0 < patch_gui.SCRIPT_SLOTS && !f.1.is_empty() && f.2 <= 3 }
+        }
+    }
+}
+
+test "bolder and lighter step from the weight around them, and heavy monospace stays monospace" {
+    let t = texts("<g font-weight=\"bold\" font-family=\"monospace\"><text x=\"0\" y=\"10\">a<tspan font-weight=\"bolder\">b</tspan><tspan font-weight=\"lighter\">c</tspan></text></g><text x=\"0\" y=\"30\" font-weight=\"900\" font-family=\"Georgia\">d</text>")
+    assert t.len() == 4
+    assert t[0].weight == 700 && t[1].weight == 900 && t[2].weight == 400
+    assert t[0].font(10.0).face == patch_gui.MONO_BOLD && t[2].font(10.0).face == ui.FACE_MONO
+    assert t[3].family == .Serif && t[3].font(10.0).face == patch_gui.SERIF_BOLD
 }

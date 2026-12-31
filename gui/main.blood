@@ -302,6 +302,7 @@ priv fn window(move flags: Flags, system_dark: bool, icons: str, prefetch: Prefe
     let r = ui.app.Runner.open<ui.app.Main, Do>()
     defer r.close()
     r.font(ICONS, icons)
+    for f in svg_fonts(std.os.macos(), std.os.windows()) { r.font(f.0, f.1, f.2) }
     ruler.scripts.install(mut r)
     let frame = Targets.Frame {}
     let asked: Set<str> = Set.new()

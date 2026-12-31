@@ -519,8 +519,9 @@ pub struct Scripts {
 pub fn Scripts.none() -> Scripts { Scripts {} }
 
 /// The first slot, and how many there are.
-pub const SCRIPT_SLOTS: u8 = ICONS + 1
-priv const MOST_FACES: u64 = 239
+pub const SCRIPT_SLOTS: u8 = SERIF_BOLD + 1
+/// Every slot from `SCRIPT_SLOTS` up to the last, 255.
+priv const MOST_FACES: u64 = 256 - SCRIPT_SLOTS.to_u64()
 
 /// Chooses a font for every script that has one.
 pub fn Scripts.from(fonts: Vec<FoundFont>) -> Scripts {
