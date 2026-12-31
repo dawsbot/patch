@@ -33,12 +33,13 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
         let .Blob { blob } = answer else { return }
         let st = frame(mut v, l)
         let as_doc = patch.is_markdown(path) && !a.raw
+        let as_picture = patch.is_svg(path) && !a.raw
         v.col("file", ui.Box { style: st }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(48.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(l.subtle) }) }) { mut v =>
-                if patch.is_markdown(path) {
+                if patch.is_markdown(path) || patch.is_svg(path) {
                     v.row("as", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-                        button(mut v, l, "Preview", .None, "Preview", .None, if as_doc { .Small } else { .Ghost }, .Plain { act: .Raw { on: false } })
-                        button(mut v, l, "Code", .None, "Code", .None, if as_doc { .Ghost } else { .Small }, .Plain { act: .Raw { on: true } })
+                        button(mut v, l, "Preview", .None, "Preview", .None, if a.raw { .Ghost } else { .Small }, .Plain { act: .Raw { on: false } })
+                        button(mut v, l, "Code", .None, "Code", .None, if a.raw { .Small } else { .Ghost }, .Plain { act: .Raw { on: true } })
                     }
                 }
                 say(mut v, if blob.is_binary { patch.file_size(blob.size) } else { "${patch.plural(blob.lines.len(), "line", "lines")} · ${patch.file_size(blob.size)}" }, mono(12.0), l.muted)
@@ -49,10 +50,27 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
             rule(mut v, "r", l.border)
             if as_doc && !a.laid.contains("page") { waiting(a, l, mut v, .Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 12) }
             else if as_doc { v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") } }
+            else if as_picture { svg_preview(a, l, repo, rev, path, mut v) }
             else if blob.is_binary { v.col("bin", ui.Box { align: .Center, pad: ui.Insets.all(48.0) }) { mut v => say(mut v, "This file is binary. Open it on github.com to see or download it.", regular(14.0), l.muted) } }
             else { code_lines(a, l, blob.lines, mut v) }
         }
     }
+}
+
+/// An SVG file drawn, as GitHub shows it: at its own size, or smaller to fit, in the middle.
+priv fn svg_preview(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let pad: f32 = 32.0
+    v.col("picture", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.all(pad) }) { mut v =>
+        let .Some(p) = Pictures.find(patch.file_url(repo, rev, path)) else { say(mut v, "Loading…", regular(14.0), l.muted); return }
+        if p.w <= 0.0 || p.h <= 0.0 { return }
+        let (w, h) = fit_width(p.w, p.h, a.file_w() - pad * 2.0 - 2.0)
+        picture(mut v, p, w, h, path)
+    }
+}
+
+/// A `w` by `h` picture's size when it may be at most `room` wide.
+pub fn fit_width(w: f32, h: f32, room: f32) -> (f32, f32) {
+    if w <= room || room <= 0.0 { (w, h) } else { (room, h * room / w) }
 }
 
 priv fn whole_text(b: patch.Blob) -> str {

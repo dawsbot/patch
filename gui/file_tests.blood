@@ -1,0 +1,88 @@
+/// An SVG file's page: drawn, as GitHub shows it, unless its code is asked for.
+namespace patch_gui.file_tests
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+/// Pictures that have loaded.
+layer Loaded(have: view Map<str, patch_gui.Picture>): patch_gui.Pictures {
+    fn find(url: str) -> Option<patch_gui.Picture> { have.lookup(url) }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) {
+    provide { Loaded(a.pictures), patch_gui.NoTargets } {
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => patch_gui.file(a, a.look(), repo(), "", "logo.svg", mut v) }
+    }
+}
+
+/// The page of `logo.svg`, with the picture `size` big when it has loaded.
+fn app(size: Option<(f32, f32)>) -> patch_gui.App {
+    let a = patch_gui.App.new(.File { repo: repo(), rev: "", path: "logo.svg" }, true, 0)
+    let blob = patch.Blob { size: 40, lines: [], is_binary: false }
+    a.store.land(patch.Landed { key: patch.Query.Blob { repo: repo(), rev: "", path: "logo.svg" }.key(), result: .Ok(.Blob { blob }) }, 0)
+    if size is .Some(s) { a.pictures.insert(patch.file_url(repo(), "", "logo.svg"), patch_gui.Picture { id: ui.ImageId { raw: 1 }, w: s.0, h: s.1 }) }
+    a
+}
+
+fn picture_box() -> ui.Id { ui.key("root").child("beside").child("main").child("file").child("picture") }
+
+/// Where things are once `a` is drawn: the box for the picture, and the picture.
+fn shown(move a: patch_gui.App) -> (Option<ui.Rect>, Option<ui.Rect>) {
+    let scene = ui.Scene.new<patch_gui.Do>(a.w, a.h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    (scene.rect_of(picture_box()), scene.rect_of(picture_box().child("p")))
+}
+
+test "an SVG file is drawn at its own size" {
+    let (_, p) = shown(app(.Some((120.0, 40.0))))
+    assert p is .Some(r) && r.w == 120.0 && r.h == 40.0
+}
+
+test "an SVG wider than the page is drawn smaller to fit, keeping its shape" {
+    let a = app(.Some((4000.0, 1000.0)))
+    let room = a.file_w() - 66.0
+    let (_, p) = shown(a)
+    assert p is .Some(r) && std.f32.abs(r.w - room) < 0.5 && std.f32.abs(r.h - room / 4.0) < 0.5
+}
+
+test "an SVG that hasn't loaded yet leaves its place empty" {
+    let (b, p) = shown(app(.None))
+    assert b is .Some(_) && p is .None
+}
+
+test "the code of an SVG file shows its code, not the picture" {
+    let a = app(.Some((120.0, 40.0)))
+    a.act(.Raw { on: true })
+    let (b, _) = shown(a)
+    assert b is .None
+}
+
+test "fit_width only ever makes a picture smaller" {
+    assert patch_gui.fit_width(100.0, 50.0, 300.0) == (100.0, 50.0)
+    assert patch_gui.fit_width(600.0, 300.0, 300.0) == (300.0, 150.0)
+}
+
+const GRADIENT_TEXT: str = """
+<svg width="200" height="80" viewBox="0 0 200 80" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="g"><stop offset="0%" style="stop-color:#00ff88"/><stop offset="100%" stop-color="#00ccff"/></linearGradient>
+  </defs>
+  <text x="40" y="58" font-size="56" fill="url(#g)">na</text>
+  <text x="40" y="70" font-size="10" fill="url(#missing)">x</text>
+</svg>
+"""
+
+test "a gradient comes to its stops' colours mixed evenly" {
+    let g = patch_gui.gradient_colors(std.bytes.of_str(GRADIENT_TEXT))
+    assert g.len() == 1 && g.lookup("g") == .Some(0x00E5C3u32)
+}
+
+test "text filled with a gradient is drawn in the gradient's colour, not black" {
+    let data = std.bytes.of_str(GRADIENT_TEXT)
+    let port = svg.probe_svg_viewport(data, 200, 80) catch { _ => { assert false; return } }
+    let texts = patch_gui.read_texts(data, port)
+    assert texts.len() == 2 && texts[0].text == "na" && texts[0].color == 0x00E5C3
+    // A gradient that isn't there leaves the text as it was.
+    assert texts[1].color == 0
+}

@@ -269,3 +269,8 @@ test "Page.live returns split Run and RunJobs queries" {
     assert [q.key() for q in patch.Page.Thread { repo: r.clone(), number: 7, tab: .Checks }.live()] == ["checks a/b 7"]
     assert patch.Page.Code { repo: r, rev: "", path: "" }.live().len() == 0
 }
+
+test "is_svg knows an SVG file by its name, in any case" {
+    assert patch.is_svg("logo.svg") && patch.is_svg("assets/Icon.SVG")
+    assert !patch.is_svg("logo.png") && !patch.is_svg("svg") && !patch.is_svg("logo.svg.txt")
+}

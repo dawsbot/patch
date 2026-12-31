@@ -68,6 +68,7 @@ pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
     let scan = xml.Scanner.new()
     scan.push(data)
     scan.finish()
+    let grads = gradient_colors(data)
     let open: Vec<Brush> = [Brush { tf: svg.tf_identity() }]
     let at = Pencil {}
     let total_bytes: u64 = 0
@@ -77,7 +78,7 @@ pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
         let .Token { token } = step else { break }
         match token.kind {
             .StartTag | .EmptyTag => {
-                let brush = read_tag(token, scan.buffer(), open[open.len() - 1], port, open.len() == 1, mut at)
+                let brush = read_tag(token, scan.buffer(), open[open.len() - 1], port, open.len() == 1, mut at, grads)
                 if token.kind is .StartTag {
                     if open.len() >= MOST_DEPTH { break }
                     open.push(brush)
@@ -93,7 +94,7 @@ pub fn read_texts(data: [u8], port: svg.Viewport) -> Vec<SvgText> {
 }
 
 /// The look inside an element. A `<text>` or `<tspan>` also moves the pencil.
-priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, is_root: bool, mut at: Pencil) -> Brush {
+priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, is_root: bool, mut at: Pencil, grads: Map<str, u32>) -> Brush {
     let b = outer
     let name = std.text.from_utf8_lossy(token.local(buf))
     match name {
@@ -110,14 +111,14 @@ priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, 
     }
     for p in props {
         if p.0 == "transform" { b.tf = svg.tf_mul(b.tf, svg.parse_transform(std.bytes.of_str(p.1), svg.Span { start: 0, end: p.1.len() })) }
-        else { paint(mut b, outer, p.0, p.1) }
+        else { paint(mut b, outer, p.0, p.1, grads) }
     }
     // What `style` says goes before the attributes.
     for p in props {
         if p.0 != "style" { continue }
         for one in p.1.split(";") {
             let cut = one.find(":") catch { _ => continue }
-            paint(mut b, outer, std.text.ascii_lower_str(one[0..cut].trim()), one[(cut + 1)..one.len()].clone().replace("!important", ""))
+            paint(mut b, outer, std.text.ascii_lower_str(one[0..cut].trim()), one[(cut + 1)..one.len()].clone().replace("!important", ""), grads)
         }
     }
     // Text in a drawing inside the drawing would need that one's own scale.
@@ -144,8 +145,9 @@ priv fn read_tag(token: xml.Token, buf: [u8], outer: Brush, port: svg.Viewport, 
     b
 }
 
-/// Takes in one property. `outer` is the look around the element.
-priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
+/// Takes in one property. `outer` is the look around the element, and `grads` the colour each
+/// gradient comes to.
+priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str, grads: Map<str, u32>) {
     let v = raw.trim()
     let low = std.text.ascii_lower_str(v)
     match key {
@@ -154,6 +156,8 @@ priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
                 .Some(.None) => b.filled = false
                 .Some(.Color(c)) => { b.fill = hex_of(c); b.color_alpha = c.a.to_f64() / 255.0; b.filled = c.a > 0 }
                 .Some(.CurrentColor) => { b.fill = b.color; b.color_alpha = 1.0; b.filled = true }
+                // Text is drawn in one colour, so a gradient's is the one its stops come to.
+                .Some(.Url(at)) => if grads.lookup(v[at.start..at.end]) is .Some(c) { b.fill = c; b.color_alpha = 1.0; b.filled = true }
                 _ => {}
             }
         }
@@ -181,6 +185,61 @@ priv fn paint(mut b: Brush, outer: Brush, key: str, raw: str) {
         "visibility" => { if low == "hidden" || low == "collapse" { b.hidden = true } }
         _ => {}
     }
+}
+
+/// The colour each gradient of a drawing comes to, by its `id`: its stops' colours mixed evenly.
+pub fn gradient_colors(data: [u8]) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    if !std.text.from_utf8_lossy(data).contains("Gradient") { return out }
+    let scan = xml.Scanner.new()
+    scan.push(data)
+    scan.finish()
+    let id = ""
+    let stops: Vec<u32> = []
+    loop {
+        // A broken end keeps the gradients before it.
+        let step = scan.next() catch { _ => break }
+        let .Token { token } = step else { break }
+        let buf = scan.buffer()
+        let name = std.text.from_utf8_lossy(token.local(buf))
+        let is_grad = name == "linearGradient" || name == "radialGradient"
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if is_grad { id = attr_of(token, buf, "id"); stops.clear() }
+                else if name == "stop" && !id.is_empty() {
+                    let c = attr_of(token, buf, "stop-color")
+                    for one in attr_of(token, buf, "style").split(";") {
+                        let cut = one.find(":") catch { _ => continue }
+                        if std.text.ascii_lower_str(one[0..cut].trim()) == "stop-color" { c = one[(cut + 1)..one.len()].trim() }
+                    }
+                    if svg.parse_color(std.bytes.of_str(c), svg.Span { start: 0, end: c.len() }) is .Some(rgba) { stops.push(hex_of(rgba)) }
+                }
+            }
+            .EndTag => {
+                if is_grad && !id.is_empty() {
+                    if stops.len() > 0 { out.insert(id.clone(), mix(stops)) }
+                    id = ""
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The value of attribute `key` of a tag, or nothing.
+priv fn attr_of(token: xml.Token, buf: [u8], key: str) -> str {
+    let it = token.attrs(buf)
+    while it.next(buf) is .Some(a) { if std.text.from_utf8_lossy(a.local(buf)) == key { return a.value(buf) } }
+    ""
+}
+
+/// Colours mixed evenly.
+priv fn mix(colors: Vec<u32>) -> u32 {
+    let (r, g, b): (u32, u32, u32) = (0, 0, 0)
+    for c in colors { r += c >> 16 & 0xFF; g += c >> 8 & 0xFF; b += c & 0xFF }
+    let n = colors.len().to_u32()
+    (r / n) << 16 | (g / n) << 8 | b / n
 }
 
 priv fn hex_of(c: svg.Rgba8) -> u32 { c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32() }

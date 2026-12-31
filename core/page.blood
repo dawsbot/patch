@@ -400,6 +400,9 @@ pub fn is_markdown(path: str) -> bool {
     low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx") || low.ends_with(".rst") || low.ends_with(".adoc") || low.ends_with(".org")
 }
 
+/// Whether a file is an SVG picture, which GitHub shows drawn rather than as its code.
+pub fn is_svg(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".svg") }
+
 /// The questions whose answers change by themselves while something runs.
 pub fn Page.live(p: Page) -> Vec<Query> {
     match p {
