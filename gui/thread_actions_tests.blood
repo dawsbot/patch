@@ -250,8 +250,7 @@ test "a comment is written, looked at and sent" {
     d.click("$BOX/write/Comment")
     d.type_in("Hi **you**")
     d.click("$BOX/write/tabs/Preview")
-    assert d.a.compose.text.preview && d.a.errands.len() == 1 && d.find("$BOX/write/Comment") is .None
-    let _ = d.hub()
+    assert d.a.compose.text.preview && d.a.errands.len() == 0 && d.find("$BOX/write/Comment") is .None
     assert d.a.compose.text.drawn is .Ready { .. } && d.a.draft.text.drawn is .None
     // Back to writing gives it the keyboard.
     d.click("$BOX/write/tabs/Write")
@@ -552,8 +551,7 @@ test "a comment is edited in its place" {
     d.click("$head/menu/edit")
     assert d.a.edit.text.body.text == "first\nline!"
     d.click("$edit/write/tabs/Preview")
-    assert d.a.errands.len() == 1 && d.a.errands[0].work is .Draw { target: .Edit, .. }
-    let _ = d.hub()
+    assert d.a.errands.len() == 0
     assert d.a.edit.text.drawn is .Ready { .. } && d.a.compose.text.drawn is .None
     d.click("$edit/write/tabs/Write")
     assert d.a.focused_pad() == .Some(.Edit)
@@ -763,11 +761,187 @@ test "each pad gets its own strokes and pastes" {
     d.a.write(.Edit, .Insert { text: "late" })
     assert d.a.edit.text.body.text == "" && d.reply() == "r"
     // Previews don't mix either.
-    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "x" })
+    d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "#1" })
+    d.a.write(.Reply, .Insert { text: " #2" })
     d.a.act(.Preview { target: .Reply, on: true })
     d.a.act(.Preview { target: .Edit, on: true })
-    let _ = d.hub("\"body\"")
-    assert d.a.compose.text.draw_id != d.a.edit.text.draw_id
+    assert d.a.errands.len() == 2 && d.a.compose.text.draw_id != d.a.edit.text.draw_id
+    let edit = d.a.errands[1].clone()
+    d.drawn(edit, .Ok(patch.Doc.from_html("<p>one</p>")))
+    assert d.a.edit.text.drawn_refined && !d.a.compose.text.drawn_refined && d.a.compose.text.draw_id != 0
+}
+
+const PADS: [patch_gui.PadTarget; 3] = [patch_gui.PadTarget.NewIssue, .Reply, .Edit]
+const KNOWN: str = "Fixes #42 with @alice :rocket:"
+
+/// The app with `text` in a pad that is on the page.
+fn open_pad(target: patch_gui.PadTarget, text: str) -> Desk {
+    let d = open(issue())
+    match target {
+        .NewIssue => { d.a.act(.Go { page: .NewIssue { repo: repo() } }); d.load() }
+        .Edit => d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
+        .Reply => {}
+    }
+    d.a.write(target, .Insert { text: text.clone() })
+    d
+}
+
+fn Desk.turn_over(mut d: Desk, target: patch_gui.PadTarget, on: bool) { d.a.act(.Preview { target, on }) }
+
+/// GitHub's answer to one errand that draws.
+fn Desk.drawn(mut d: Desk, e: patch_gui.Errand, move result: Result<patch.Doc, patch.ApiError>) {
+    let .Draw { target, .. } = e.work else { return }
+    d.a.report(patch_gui.Report { id: e.id, gen: e.gen, outcome: .Drawn { target, result: move result } })
+}
+
+/// The words of a preview, as they are laid out before the next frame. Nothing when that frame would
+/// have none to show. Where words are, and not spaces, is what is laid out, so they run together.
+fn Desk.preview(mut d: Desk, target: patch_gui.PadTarget) -> str needs { ui.WindowHost } {
+    let ruler = patch_gui.Ruler.new()
+    let _ = d.a.prepare(mut ruler, ui.Window.headless(.Dark))
+    d.show()
+    let out = ""
+    if d.a.laid.get_view(target.paper()) is .Some(l) { for m in l.marks { if m is .Words { text, .. } { out.push(text) } } }
+    out
+}
+
+fn no_spaces(s: str) -> str { s.replace(" ", "") }
+
+test "every pad previews plain Markdown at once, without GitHub" {
+    provide { ui.WindowHost } {
+        for target in PADS {
+            for x in [("**bold**", "bold"), ("- one\n- two", "one"), ("- [x] done\n- [ ] open", "done"), ("```rust\nlet n = 1 // #42 @alice\n```", "@alice"), ("> [!NOTE]\n> Mind this", "Mind this")] {
+                let d = open_pad(target, x.0)
+                d.turn_over(target, true)
+                let w = d.a.writing(target)
+                assert w.drawn is .Ready { .. } && w.drawn_refined && w.draw_id == 0
+                assert d.a.errands.len() == 0 && d.a.running == 0 && d.preview(target).contains(no_spaces(x.1))
+                d.turn_over(target, false)
+                d.turn_over(target, true)
+                assert d.a.errands.len() == 0 && d.a.laid.contains(target.paper())
+            }
+            // Blank text has no preview, nor what was there before it.
+            let d = open_pad(target, KNOWN)
+            d.turn_over(target, true)
+            let late = std.mem.take(mut d.a.errands)
+            d.turn_over(target, false)
+            d.a.write(target, .Edit { key: .SelectAll })
+            d.a.write(target, .Insert { text: " \n " })
+            d.turn_over(target, true)
+            for e in late { d.drawn(e, .Ok(patch.Doc.from_html("<p>late</p>"))) }
+            let w = d.a.writing(target)
+            assert w.drawn is .None && w.drawn_of == "" && !w.drawn_refined && w.draw_id == 0
+            assert d.a.errands.len() == 0 && d.preview(target) == "" && d.says("Nothing to preview")
+        }
+    }
+}
+
+test "every pad shows its own preview until GitHub's comes" {
+    provide { ui.WindowHost } {
+        for target in PADS {
+            let d = open_pad(target, KNOWN)
+            d.turn_over(target, true)
+            assert d.preview(target).contains(no_spaces(KNOWN)) && d.a.errands.len() == 1 && d.a.running == 1
+            assert d.a.errands[0].work is .Draw { target: t, repo: r, text } && t == target && r == repo() && text == KNOWN
+            // Once is enough while it is on its way.
+            d.turn_over(target, false)
+            d.turn_over(target, true)
+            assert d.a.errands.len() == 1 && d.a.running == 1
+            let asked = std.mem.take(mut d.a.errands)
+            d.drawn(asked[0], .Ok(patch.Doc.from_html("<p>Fixes <a href=\"https://x.y\">the crash</a></p>")))
+            assert !d.a.laid.contains(target.paper()) && d.a.writing(target).drawn_refined && d.a.running == 0
+            assert d.preview(target) == "Fixesthecrash"
+            // And once it is there.
+            d.turn_over(target, false)
+            d.turn_over(target, true)
+            assert d.a.errands.len() == 0 && d.a.laid.contains(target.paper())
+        }
+    }
+}
+
+test "a preview stays when GitHub can't draw it" {
+    provide { ui.WindowHost } {
+        for target in PADS {
+            let d = open_pad(target, KNOWN)
+            d.turn_over(target, true)
+            assert d.preview(target).contains(no_spaces(KNOWN))
+            let asked = std.mem.take(mut d.a.errands)
+            d.drawn(asked[0], .Err(.Offline))
+            assert d.a.laid.contains(target.paper()) && d.preview(target).contains(no_spaces(KNOWN)) && d.a.running == 0
+            let w = d.a.writing(target)
+            assert w.drawn is .Ready { .. } && !w.drawn_refined && w.draw_id == 0
+            // The next look asks again.
+            d.turn_over(target, false)
+            d.turn_over(target, true)
+            assert d.a.errands.len() == 1 && d.preview(target).contains(no_spaces(KNOWN))
+            let again = std.mem.take(mut d.a.errands)
+            d.drawn(again[0], .Ok(patch.Doc.from_html("<p>theirs</p>")))
+            assert d.preview(target) == "theirs"
+        }
+    }
+}
+
+test "GitHub's preview of an older text is not shown" {
+    provide { ui.WindowHost } {
+        for target in PADS {
+            for more in [" and #43", " more"] {
+                // It comes while the text is written, or once the newer one is previewed.
+                for is_early in [true, false] {
+                    let d = open_pad(target, KNOWN)
+                    d.turn_over(target, true)
+                    let old = std.mem.take(mut d.a.errands)
+                    d.turn_over(target, false)
+                    d.a.write(target, .Insert { text: more.clone() })
+                    if is_early { d.drawn(old[0], .Ok(patch.Doc.from_html("<p>old</p>"))) }
+                    d.turn_over(target, true)
+                    if !is_early { d.drawn(old[0], .Ok(patch.Doc.from_html("<p>old</p>"))) }
+                    assert d.preview(target).contains(no_spaces("$KNOWN$more")) && !d.a.writing(target).drawn_refined
+                    assert d.a.errands.len() == 1 && d.a.errands[0].id == d.a.writing(target).draw_id
+                    let new = std.mem.take(mut d.a.errands)
+                    d.drawn(new[0], .Ok(patch.Doc.from_html("<p>new</p>")))
+                    assert d.preview(target) == "new" && d.a.running == 0
+                }
+            }
+            // The newer text may need nothing of GitHub.
+            let d = open_pad(target, KNOWN)
+            d.turn_over(target, true)
+            let old = std.mem.take(mut d.a.errands)
+            d.turn_over(target, false)
+            d.a.write(target, .Edit { key: .SelectAll })
+            d.a.write(target, .Insert { text: "plain" })
+            d.turn_over(target, true)
+            d.drawn(old[0], .Ok(patch.Doc.from_html("<p>old</p>")))
+            assert d.preview(target) == "plain" && d.a.errands.len() == 0 && d.a.running == 0
+        }
+    }
+}
+
+test "a preview for another account is not shown" {
+    provide { ui.WindowHost } {
+        for target in PADS {
+            for result in [Result<patch.Doc, patch.ApiError>.Ok(patch.Doc.from_html("<p>theirs</p>")), .Err(.RateLimited)] {
+                let d = open_pad(target, KNOWN)
+                d.turn_over(target, true)
+                let e = std.mem.take(mut d.a.errands)[0].clone()
+                d.drawn(patch_gui.Errand { gen: e.gen + 1, ..e.clone() }, result.clone())
+                assert d.preview(target).contains(no_spaces(KNOWN)) && !d.a.writing(target).drawn_refined && d.a.writing(target).draw_id == e.id
+                assert d.a.running == 0 && !d.a.store.is_prefetch_paused(d.a.now_ms)
+            }
+        }
+    }
+}
+
+test "a paste that comes after the text was turned over is in the preview" {
+    provide { ui.WindowHost } {
+        for target in PADS {
+            for was in ["", "words "] {
+                let d = open_pad(target, was)
+                d.turn_over(target, true)
+                assert d.a.paste(target, d.a.writing(target).seq, "pasted")
+                assert d.a.writing(target).preview && d.preview(target) == no_spaces("${was}pasted")
+            }
+        }
+    }
 }
 
 test "pads wrap anew when the window changes" {
@@ -863,7 +1037,7 @@ fn Desk.edit(mut d: Desk, id: str, raw: str, target: patch.CommentTarget = .Issu
 test "another account finds nothing of the last one's" {
     let d = open(issue())
     d.a.write(.Reply, .Focus { on: true })
-    d.a.write(.Reply, .Insert { text: "secret" })
+    d.a.write(.Reply, .Insert { text: "secret #1" })
     d.a.act(.Preview { target: .Reply, on: true })
     d.a.act(.React { id: "IC_1", kind: .ThumbsUp })
     d.edit("IC_1", "first")

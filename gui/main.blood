@@ -666,7 +666,9 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
     let at = a.scroll
     let top = a.long_top
+    let flips = false
     if move (r.take_slot(ix)) is .Some(lw) {
+        flips = a.see_pad(mut lw.session.scene)
         let id = pane(a.visit)
         at = lw.session.scene.eph.scroll_of(id)
         let inner = id.child("in")
@@ -677,7 +679,7 @@ priv fn measure(mut r: ui.app.Runner<ui.app.Main, Do>, mut a: App) -> bool {
     }
     a.scrolled = at
     let near = std.f32.floor(at / STRIDE) * STRIDE
-    let moved = near != a.scroll || top != a.long_top
+    let moved = near != a.scroll || top != a.long_top || flips
     a.scroll = near
     a.long_top = top
     moved

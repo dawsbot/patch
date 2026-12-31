@@ -1,0 +1,782 @@
+/// Naming people with `@`: finding the name, who is offered, and choosing with a keyboard and a pointer.
+namespace patch_gui.mention_tests
+
+const NOW: i64 = 1_800_000_000
+const NONE: ui.Mods = ui.Mods {}
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const TARGETS: [patch_gui.PadTarget; 3] = [patch_gui.PadTarget.NewIssue, .Reply, .Edit]
+
+layer NoPictures: patch_gui.Pictures {
+    fn find(_url: str) -> Option<patch_gui.Picture> { .None }
+    fn face(_script: patch_gui.Script, _c: u32, face: u8) -> u8 { face }
+}
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+fn person(login: str) -> patch.Actor { patch.Actor { login: login.clone(), avatar: "" } }
+fn talk(number: u64 = 7) -> patch.Page { .Thread { repo: repo(), number, tab: .Talk } }
+fn form() -> patch.Page { .NewIssue { repo: repo() } }
+
+fn comment(by: str, id: str) -> patch.Comment {
+    patch.Comment { by: person(by), role: "", at: NOW - 120, body: patch.Doc.from_html("<p>words</p>"), reactions: [], id: id.clone(), raw: "words", can_edit: true, can_delete: true, can_react: true, is_mine: true }
+}
+
+/// `olive` opened it, `Peter` and `alfred` wrote in it, and the rest are around.
+fn thread() -> patch.Thread {
+    patch.Thread {
+        number: 7, title: "It breaks", state: .Open, labels: [], assignees: [person("zed")], milestone: "", milestone_done: 0, participants: [person("OLIVE"), person("quinn")], participant_count: 2, comments: 2,
+        opening: comment("olive", "I_7"), linked: [], more: "", pull: .None, id: "I_7", can_close: true,
+        events: [.Comment { comment: comment("Peter", "IC_1") }, .Comment { comment: comment("ghost", "IC_2") }, .Review { id: 5, state: .Commented, comment: comment("alfred", "PRR_1") }, .Comment { comment: comment("peter", "IC_3") }],
+    }
+}
+
+fn pull() -> patch.Thread {
+    let t = thread()
+    t.pull = .Some(patch.Pull { head: "twice", base: "main", head_owner: "a", additions: 1, deletions: 1, files: 1, commits: 1, check: .Passed, merged_by: "", merged_at: 0, decision: "", mergeable: "MERGEABLE", reviewers: [patch.Reviewer { who: person("rita"), state: .None }] })
+    t
+}
+
+/// The whole app in a window that isn't there.
+struct Desk { a: patch_gui.App, w: ui.Scene<patch_gui.Do>, sh: ui.FakeShell, t: patch.Thread, talks: Vec<patch.ReviewThread>, helpers: Vec<str>, time: u64 }
+
+fn Desk.answer(d: Desk, q: patch.Query) -> Option<patch.Answer> {
+    .Some(match q {
+        .Me => .Me { me: person("mona") }
+        .Repo { .. } => .Repo { info: patch.RepoInfo { id: repo(), ..patch_gui.press_tests.about() } }
+        .Thread { number, .. } => .Thread { thread: patch.Thread { number, ..d.t.clone() } }
+        .ReviewThreads { .. } => .ReviewThreads { threads: d.talks.clone() }
+        .PullChecks { .. } => .Checks { checks: [] }
+        .IssueMeta { .. } => .IssueMeta { meta: patch.IssueMeta { has_issues: true, can_triage: true, labels: [], assignees: [person(x) for x in d.helpers] } }
+        _ => return .None
+    })
+}
+
+fn draw(a: patch_gui.App, mut v: ui.View<patch_gui.Do>) { provide { NoPictures, patch_gui.NoTargets } { patch_gui.draw(a, mut v) } }
+fn step(mut a: patch_gui.App, move act: patch_gui.Do, move c: ui.Cmds<patch_gui.Do>) -> ui.Cmds<patch_gui.Do> { a.step(move act, mut c); c }
+
+fn open(page: patch.Page, w: f32 = 1280.0, t: patch.Thread = thread(), h: f32 = 2400.0, talks: Vec<patch.ReviewThread> = []) -> Desk {
+    let a = patch_gui.App.new(page, true, NOW)
+    a.w = w
+    a.h = h
+    let d = Desk { a, w: ui.Scene.open<patch_gui.Do>(8192, w, h), sh: ui.FakeShell {}, t: t.clone(), talks: talks.clone(), helpers: ["alice", "Albert", "bob", "sal", "mona", "olive"], time: 1 }
+    d.w.prefer(.Instant)
+    // The form would give its title the keyboard with the first thing that is done.
+    d.a.focus = .None
+    d.load()
+    d
+}
+
+/// A page with this pad on it, which has the keyboard.
+fn at(target: patch_gui.PadTarget, w: f32 = 1280.0, h: f32 = 2400.0) -> Desk needs { std.r#test.Asserts } {
+    let d = open(if target == .NewIssue { form() } else { talk() }, w, thread(), h)
+    if target == .Edit { d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" }) }
+    d.show()
+    let r = d.pad(target)
+    let port = d.port()
+    // In a low window the page has to be scrolled to it.
+    if r.y + r.h > port.y + port.h { d.scroll_page(r.y - port.y - 10.0); r = d.pad(target) }
+    d.press(r.x + r.w - 4.0, std.num.min(r.y + r.h, port.y + port.h) - 4.0)
+    assert d.a.focused_pad() == .Some(target)
+    d
+}
+
+fn Desk.load(mut d: Desk) {
+    for _ in 0..4 { for q in d.a.store.take_jobs() { if d.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } } }
+    d.show()
+}
+
+fn Desk.show(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+}
+
+fn Desk.port(d: Desk) -> ui.Rect { d.w.rect_of(ui.key("root").child("page${d.a.visit}")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+/// Scrolls the page, and draws as the window's loop does: until the app has seen where everything is.
+fn Desk.scroll_page(mut d: Desk, by: f32) {
+    let _ = d.w.eph.scroll_by(ui.key("root").child("page${d.a.visit}"), by, 100_000.0, d.w.now_ns)
+    d.w.scroll_moved = true
+    d.show()
+    d.settle()
+}
+
+fn Desk.settle(mut d: Desk) { for _ in 0..4 { if d.a.see_pad(mut d.w) { d.show() } } }
+
+fn Desk.put(mut d: Desk, ev: ui.Input, button: ui.Button = .Left) {
+    d.time += 1_000_000
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut d.w, ev, 0, ui.engine.InputMeta { button, time_ns: d.time })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(d.a, mut d.w.draft); pump = drv.after_draw(mut d.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut d.w)
+                ui.dispatch_enqueue(mut d.w, step(mut d.a, move msg, move sink))
+                pump = drv.after_on(mut d.w)
+            }
+        }
+    }
+    d.show()
+}
+
+fn Desk.key(mut d: Desk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { d.put(.Key { key, mods }) }
+fn Desk.undo(mut d: Desk) { d.key(.Char { ch: 'z' }, CMD) }
+
+/// Types as a keyboard does: Space and Enter are keys, and the rest is text.
+fn Desk.type_in(mut d: Desk, words: str) {
+    for i in 0..words.len() {
+        match words.byte(i) { ' ' => d.key(.Space), '\n' => d.key(.Enter), _ => d.put(.Commit { text: words[i..i + 1].clone() }) }
+    }
+}
+
+fn Desk.press(mut d: Desk, x: f32, y: f32, button: ui.Button = .Left) {
+    d.time += 1_000_000_000
+    d.put(.Move { x, y })
+    d.put(.Down { x, y }, button)
+    d.put(.Up { x, y }, button)
+}
+
+fn Desk.pad(d: Desk, target: patch_gui.PadTarget) -> ui.Rect needs { std.r#test.Asserts } {
+    let r = d.w.rect_of(d.a.pad_id(target))
+    assert r is .Some(_)
+    r ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// The box that a pad is in, with its tabs, by the same names as `App.pad_id`.
+fn Desk.box_id(d: Desk, target: patch_gui.PadTarget) -> ui.Id {
+    let in_ = ui.key("root").child("page${d.a.visit}").child("in")
+    let main_ = in_.child("thread").child("cols").child("main")
+    match target {
+        .NewIssue => { let f = in_.child("new_issue"); (if d.a.is_wide() { f.child("cols").child("main") } else { f.child("main") }).child("write") }
+        .Reply => main_.child("compose").child("box").child("write")
+        .Edit => main_.child("row-e0").child("box").child("body").child("edit").child("write")
+    }
+}
+
+/// Where the line with the caret is.
+fn Desk.line_y(d: Desk, target: patch_gui.PadTarget) -> f32 needs { std.r#test.Asserts } {
+    let body = d.a.writing(target).body
+    let (row, _) = body.caret_at(d.a.sheet(target))
+    d.pad(target).y + body.row_y(row)
+}
+
+fn Desk.list_id(d: Desk, target: patch_gui.PadTarget) -> ui.Id { d.box_id(target).child("mentions").child("at").child("list") }
+fn Desk.row_id(d: Desk, target: patch_gui.PadTarget, i: u64) -> ui.Id { d.list_id(target).child("rows").index(i) }
+fn Desk.list(d: Desk, target: patch_gui.PadTarget) -> Option<ui.Rect> { d.w.rect_of(d.list_id(target)) }
+fn Desk.away(d: Desk) -> bool { d.w.rect_of(ui.key("root").child("away").child("all")) is .Some(_) }
+/// Whether the list isn't there, nor anything that it leaves behind.
+fn Desk.is_shut(d: Desk, target: patch_gui.PadTarget) -> bool { d.list(target) is .None && !d.away() && !d.a.is_floating() }
+
+fn Desk.names(d: Desk) -> Vec<str> { if d.a.mentions() is .Some(m) { [x.actor.login.clone() for x in m.people] } else { [] } }
+fn Desk.hints(d: Desk) -> Vec<str> { if d.a.mentions() is .Some(m) { [x.hint.clone() for x in m.people] } else { [] } }
+fn Desk.text(d: Desk, target: patch_gui.PadTarget) -> str { d.a.writing(target).body.text.clone() }
+/// The row that Enter takes.
+fn Desk.row(d: Desk) -> u64 { if d.a.mentions() is .Some(m) { d.a.mention_row(m) } else { 99 } }
+/// How often it was asked who else there is since the last time.
+fn Desk.asks_who(mut d: Desk) -> u64 { let n: u64 = 0; for q in d.a.store.take_jobs() { if q is .IssueMeta { .. } { n += 1 } }; n }
+/// The people that a thread asks for arrive.
+fn Desk.meet(mut d: Desk) needs { std.r#test.Asserts } {
+    let q = patch.Query.IssueMeta { repo: repo() }
+    let answer = d.answer(q)
+    assert answer is .Some(_)
+    if answer is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) }
+    d.show()
+}
+
+/// The name at the end of a text, or where a `|` is.
+fn found(s: str) -> Option<patch_gui.MentionQuery> {
+    let parts = s.split("|")
+    patch_gui.mention_in(s.replace("|", ""), parts[0].len())
+}
+fn is_at(s: str, at: u64, query: str) -> bool { found(s) is .Some(q) && q.at == at && q.query == query && q.end == at + 1 + query.len() }
+
+test "a name is found after an @ that starts a word" {
+    assert is_at("@", 0, "") && is_at("@al", 0, "al") && is_at("@alice_corp", 0, "alice_corp") && is_at("@A-1", 0, "A-1")
+    for before in [" ", "\t", "\n", "(", "[", "{", ">", "*", "_", "~", ",", ";", ":", "/"] {
+        assert is_at("hey$before@", 4, "") && is_at("hey$before@al", 4, "al")
+    }
+    assert is_at("@al|ice", 0, "al") && is_at("é @al", 3, "al")
+    let long = "a".repeat(39)
+    assert is_at("@$long", 0, long)
+    assert found("@${long}a") is .None
+    // A caret that is out of the text.
+    assert patch_gui.mention_in("🙂 @a", 8) is .None && patch_gui.mention_in("", 1) is .None && patch_gui.mention_in("🙂 @a", 7) is .Some(_)
+}
+
+test "an address, a word and plain text have no name" {
+    for s in ["", "al", "foo@bar", "foo@", "1@al", "-@al", ".@al", "@@al", "é@al", "@al ", "@al.", "@al/", "|@al", "@al\n", "`@", "@é"] { assert found(s) is .None }
+}
+
+test "between backticks there is no name" {
+    for s in ["`@al", "`@al|`", "a `b @al", "a `b @al| c` d", "``a ` @al", "``a ` @al| ``", "`a\n@al|\nb`", "\\\\`@al"] { assert found(s) is .None }
+    for s in ["`a` @al", "`a` @al| `b`", "``a ` b`` @al", "\\` @al", "it`s odd\n@al", "it`s odd\n\n@al| `b`", "it`s ``odd``\n@al"] { assert found(s) is .Some(q) && q.query == "al" }
+}
+
+test "in a block of code there is no name" {
+    for s in [
+        "```\n@al", "```\n@al|\n```", "~~~\n@al", "```js\n\n@al", "``` @al", "  ```\n  @al", "````\n```\n@al", "```\n~~~\n@al", "```\n``` no\n@al", "> ```\n> @al", "```\n> ```\n@al", "- a\n\n  ```\n  @al", "```\na\n```\n~~~\n@al",
+        "```\n    ```\n@al", "```\n\t```\n@al", "   ```\n@al", ">    ```\n> @al", "> ```\n>     ```\n> @al",
+    ] { assert found(s) is .None }
+    for s in ["```\na\n```\n@al", "~~~\na\n~~~~  \n@al", "```a```\n@al", "``\n\n@al", "> ```\n> a\n\n@al", "> ```\n> a\n> ```\n@al", "@al|\n```\na\n```", "> @al", "    ```\n@al", "\t```\n@al", "```\n   ```\n@al", ">     ```\n> @al"] { assert found(s) is .Some(q) && q.query == "al" }
+}
+
+test "a pad offers names only while it is written in" {
+    let w = patch_gui.Writing {}
+    let p = move w.body
+    let g = patch_gui.Sheet.of(600.0, 7.2)
+    let _ = p.take(.Focus { on: true }, g, false)
+    let _ = p.take(.Insert { text: "@al" }, g, false)
+    assert patch_gui.mention_at(p) is .Some(_) && patch_gui.mention_at(p, true) is .None
+    p.anchor = 1
+    assert patch_gui.mention_at(p) is .None
+    p.anchor = 3
+    p.composing = "か"
+    assert patch_gui.mention_at(p) is .None
+    p.composing = ""
+    p.focused = false
+    assert patch_gui.mention_at(p) is .None
+}
+
+test "whoever is in the thread comes first, and nobody comes twice" {
+    let d = open(talk(), 1280.0, pull())
+    assert [x.actor.login.clone() for x in d.a.mention_people()] == ["olive", "Peter", "alfred", "rita", "zed", "quinn", "mona"]
+    assert [x.hint.clone() for x in d.a.mention_people()] == ["Author", "Participant", "Participant", "Participant", "Participant", "Participant", ""]
+    d.a.store.land(patch.Landed { key: patch.Query.IssueMeta { repo: repo() }.key(), result: .Ok(d.answer(.IssueMeta { repo: repo() }) ?? .Me { me: person("") }) }, 0)
+    d.a.store.land(patch.Landed { key: patch.Query.Contributors { repo: repo() }.key(), result: .Ok(.People { people: [person("bob"), person("carl"), person("Ghost"), person("")], total: 4 }) }, 0)
+    assert [x.actor.login.clone() for x in d.a.mention_people()] == ["olive", "Peter", "alfred", "rita", "zed", "quinn", "alice", "Albert", "bob", "sal", "mona", "carl"]
+    // A new issue has nobody in it yet.
+    let d = open(form())
+    assert [x.actor.login.clone() for x in d.a.mention_people()] == ["alice", "Albert", "bob", "sal", "mona", "olive"]
+}
+
+test "names that start with what is typed come before those that have it inside" {
+    let all = [patch_gui.MentionPerson { actor: person(x), hint: "" } for x in ["Sal", "bob", "ALfred", "royal", "al", "x", "y", "z"]]
+    assert [x.actor.login.clone() for x in patch_gui.rank_mentions(all, "aL")] == ["ALfred", "al", "Sal", "royal"]
+    assert patch_gui.rank_mentions(all, "").len() == patch_gui.MOST_MENTIONS && patch_gui.rank_mentions(all, "")[0].actor.login == "Sal"
+    assert patch_gui.rank_mentions(all, "nobody").len() == 0
+}
+
+test "a name is written with the keyboard in every pad" {
+    for target in TARGETS {
+        for accept in [ui.KeyIn.Enter, .Tab] {
+            let d = at(target)
+            d.type_in("hi ")
+            assert d.is_shut(target)
+            d.type_in("@")
+            d.load()
+            assert d.list(target) is .Some(_) && d.away() && d.a.is_floating() && d.names().len() == 6 && d.a.mention.selected == 0
+            d.type_in("al")
+            let names = d.names()
+            assert names == (if target == .NewIssue { ["alice", "Albert", "sal"] } else { ["alfred", "alice", "Albert", "sal"] })
+            // Around the end and back.
+            d.key(.Up)
+            assert d.a.mention.selected == names.len() - 1
+            d.key(.Down)
+            d.key(.Down)
+            assert d.a.mention.selected == 1 && d.text(target) == "hi @al"
+            d.key(accept)
+            assert d.text(target) == "hi @${names[1]} " && d.a.focused_pad() == .Some(target) && d.is_shut(target)
+            let body = d.a.writing(target).body
+            assert body.caret == body.text.len() && body.anchor == body.caret && d.a.mention.selected == 0
+            // The keyboard is still there, and the keys do again what they did.
+            d.type_in("x\ny")
+            assert d.text(target) == "hi @${names[1]} x\ny"
+            for _ in 0..3 { d.undo() }
+            assert d.text(target) == "hi @${names[1]} "
+            d.undo()
+            assert d.text(target) == "hi @al" && d.a.writing(target).body.caret == 6
+            d.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+            assert d.text(target) == "hi @${names[1]} "
+        }
+    }
+}
+
+test "what is typed next starts from the first name again" {
+    let d = at(.Reply)
+    d.type_in("@")
+    d.key(.Down)
+    d.key(.Down)
+    assert d.a.mention.selected == 2
+    d.type_in("p")
+    assert d.a.mention.selected == 0 && d.names()[0] == "Peter"
+    d.key(.Enter)
+    assert d.text(.Reply) == "@Peter "
+}
+
+test "Escape closes the list for that @ and nothing else" {
+    for target in TARGETS {
+        let d = at(target)
+        d.type_in("@a")
+        assert d.list(target) is .Some(_)
+        d.key(.Escape)
+        assert d.is_shut(target) && d.a.focused_pad() == .Some(target) && d.text(target) == "@a" && d.a.page == (if target == .NewIssue { form() } else { talk() })
+        assert target != .Edit || d.a.edit.id == "IC_1"
+        // Not while the same name goes on, nor on the way back to it.
+        d.type_in("l")
+        assert d.is_shut(target)
+        d.type_in(" x")
+        for _ in 0..2 { d.key(.Left) }
+        assert d.is_shut(target) && d.a.writing(target).body.caret == 3
+        // Enter is a new line again.
+        d.key(.Enter)
+        assert d.text(target) == "@al\n x"
+        d.key(.End)
+        d.type_in(" @")
+        assert d.list(target) is .Some(_)
+        // The same place, but another @.
+        d.key(.Escape)
+        d.key(.Backspace)
+        assert d.is_shut(target)
+        d.type_in("@")
+        assert d.list(target) is .Some(_)
+    }
+}
+
+test "a click on a row writes the name and gives the pad the keyboard" {
+    for target in TARGETS {
+        for w in [1280.0f32, 400.0] {
+            let d = at(target, w)
+            d.type_in("see @")
+            d.load()
+            let names = d.names()
+            // The last row is under the pad's own box, or over it.
+            let last = names.len() - 1
+            let r = d.w.rect_of(d.row_id(target, last)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            assert r.h == patch_gui.MENTION_ROW
+            d.press(r.x + r.w / 2.0, r.y + r.h / 2.0)
+            assert d.text(target) == "see @${names[last]} " && d.is_shut(target) && d.a.focused_pad() == .Some(target)
+            d.type_in("now")
+            assert d.text(target) == "see @${names[last]} now"
+            for _ in 0..2 { d.undo() }
+            assert d.text(target) == "see @"
+        }
+    }
+}
+
+test "a click beside the list only closes it, and one in the pad goes on writing" {
+    let d = at(.Reply)
+    d.type_in("words @")
+    let button = d.w.rect_of(ui.key("root").child("tabs").child("Issues").child("b")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    d.press(button.x + 10.0, button.y + 10.0)
+    assert d.a.page == talk() && d.is_shut(.Reply)
+    // In the pad, a click moves the caret at once.
+    let d = at(.Reply)
+    d.type_in("words @")
+    let r = d.pad(.Reply)
+    assert d.list(.Reply) is .Some(_)
+    d.press(r.x + patch_gui.PAD_X + 2.1 * d.a.sheet(.Reply).adv, r.y + patch_gui.PAD_Y + 5.0)
+    assert d.a.compose.text.body.caret == 2 && d.is_shut(.Reply) && d.a.focused_pad() == .Some(.Reply)
+    d.type_in("X")
+    assert d.text(.Reply) == "woXrds @"
+    // The padding of the list is not beside it.
+    let d = at(.Reply)
+    d.type_in("words @")
+    let list = d.list(.Reply) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    d.press(list.x + 3.0, list.y + 3.0)
+    assert d.list(.Reply) is .Some(_) && d.a.focused_pad() == .Some(.Reply) && d.a.compose.text.body.caret == 7
+}
+
+test "Shift+Tab closes the list, and Shift+Enter is a new line" {
+    let d = at(.Reply)
+    d.type_in("@")
+    d.key(.Tab, ui.Mods { shift: true })
+    assert d.is_shut(.Reply) && d.a.focused_pad() == .Some(.Reply) && d.text(.Reply) == "@"
+    let d = at(.Reply)
+    d.type_in("@")
+    d.key(.Enter, ui.Mods { shift: true })
+    assert d.is_shut(.Reply) && d.text(.Reply) == "@\n"
+}
+
+test "a menu that opens takes the place of the list, and Escape closes it first" {
+    let d = at(.Reply)
+    d.type_in("@")
+    d.a.act(.Pop { menu: .App })
+    d.show()
+    assert d.list(.Reply) is .None && d.away()
+    d.key(.Escape)
+    assert d.a.menu == .None && d.list(.Reply) is .Some(_)
+    d.key(.Escape)
+    assert d.is_shut(.Reply)
+}
+
+test "when nobody matches, nothing is left of the list" {
+    for target in TARGETS {
+        let d = at(target)
+        d.type_in("@zzz")
+        assert d.a.mention_query() is .Some(_) && d.is_shut(target)
+        d.key(.Enter)
+        assert d.text(target) == "@zzz\n"
+        d.key(.Backspace)
+        for _ in 0..3 { d.key(.Backspace) }
+        assert d.text(target) == "@" && d.list(target) is .Some(_)
+    }
+}
+
+test "the list goes with its page, its editor and its account" {
+    for target in TARGETS {
+        let d = at(target)
+        d.type_in("@")
+        d.key(.Down)
+        d.a.act(.Go { page: .Code { repo: repo(), rev: "", path: "" } })
+        d.show()
+        assert !d.a.is_floating() && !d.away() && d.a.mention.selected == 0
+        let d = at(target)
+        d.type_in("@")
+        d.key(.Down)
+        d.a.reset_for_account_switch(.Some(.Me { me: person("other") }))
+        d.show()
+        assert !d.a.is_floating() && !d.away() && d.a.mention.selected == 0
+        // Without the keyboard there is no list, and with it again there is.
+        let d = at(target)
+        d.type_in("@")
+        d.key(.Escape)
+        d.a.write(target, .Focus { on: false })
+        d.show()
+        assert d.is_shut(target) && d.a.mention.dismissed_at is .None
+        d.a.write(target, .Focus { on: true })
+        d.show()
+        assert d.list(target) is .Some(_)
+        d.a.act(.Preview { target, on: true })
+        d.show()
+        assert d.is_shut(target)
+    }
+    let d = at(.Edit)
+    d.type_in("@")
+    d.a.act(.CancelEdit)
+    d.show()
+    assert !d.a.is_floating() && !d.away()
+}
+
+test "Cmd+Enter sends what is written, also with the list open" {
+    for target in TARGETS {
+        let d = at(target)
+        if target == .NewIssue { d.a.draft.title = "Title" }
+        d.type_in("@al")
+        d.key(.Enter, CMD)
+        assert d.a.is_locked(target) && d.text(target) == "@al" && d.is_shut(target) && d.a.errands.len() == 1
+    }
+}
+
+test "a thread asks who else there is once someone is being named" {
+    let d = at(.Reply)
+    assert d.asks_who() == 0
+    d.type_in("hi")
+    assert d.asks_who() == 0
+    d.type_in(" @")
+    assert d.names() == ["olive", "Peter", "alfred", "zed", "quinn", "mona"] && d.hints()[0] == "Author" && d.hints()[1] == "Participant"
+    assert d.asks_who() == 1
+    // Once is enough.
+    d.type_in("a")
+    d.key(.Backspace)
+    d.key(.Escape)
+    d.type_in(" @")
+    assert d.asks_who() == 0
+}
+
+test "the one who is chosen stays chosen when more people arrive" {
+    let d = at(.Reply)
+    d.t.events.push(.Comment { comment: comment("royal", "IC_4") })
+    d.a.act(.Refresh)
+    let jobs = d.a.store.take_jobs()
+    for q in jobs { if d.answer(q) is .Some(x) { d.a.land(patch.Landed { key: q.key(), result: .Ok(x) }) } }
+    d.show()
+    d.type_in("@al")
+    assert d.names() == ["alfred", "royal"]
+    d.key(.Down)
+    d.load()
+    assert d.names() == ["alfred", "alice", "Albert", "royal", "sal"] && d.row() == 3
+    d.key(.Enter)
+    assert d.text(.Reply) == "@royal "
+}
+
+test "the list stays in the window and moves nothing" {
+    for target in TARGETS {
+        for w in [1280.0f32, 980.0, 640.0, 400.0] {
+            for before in ["", "some words to go before the name ", "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve "] {
+                let d = at(target, w)
+                if before != "" { d.a.write(target, .Insert { text: before.clone() }) }
+                d.show()
+                let was = [d.w.rect_of(d.box_id(target)), d.w.rect_of(d.a.pad_id(target))]
+                let tall = d.w.rect_of(ui.key("root").child("page${d.a.visit}").child("in"))
+                d.type_in("@")
+                d.load()
+                let (.Some(r), .Some(box)) = (d.list(target), d.w.rect_of(d.a.pad_id(target))) else { assert false; return }
+                assert [d.w.rect_of(d.box_id(target)), .Some(box)] == was && d.w.rect_of(ui.key("root").child("page${d.a.visit}").child("in")) == tall
+                assert r.x >= box.x && r.x + r.w <= box.x + box.w && r.x + r.w <= w && r.h == d.names().len().to_f32() * patch_gui.MENTION_ROW + 16.0
+                // Right under the line of the name.
+                let y = d.line_y(target)
+                assert std.f32.abs(r.y - (y + patch_gui.PAD_LEAD + 4.0)) < 0.6
+                // Above it, where there is no room under it.
+                d.a.pad_room = .Some((800.0, y - box.y + 60.0))
+                d.show()
+                let (.Some(r), .Some(box)) = (d.list(target), d.w.rect_of(d.a.pad_id(target))) else { assert false; return }
+                assert std.f32.abs(r.y + r.h - (y - 4.0)) < 0.6 && [d.w.rect_of(d.box_id(target)), .Some(box)] == was
+            }
+        }
+    }
+}
+
+test "the app learns how much room there is around a pad" {
+    let d = at(.Reply)
+    d.type_in("@")
+    assert !d.a.see_pad(mut d.w)
+    let (above, below) = d.a.pad_room ?? (0.0, 0.0)
+    let port = d.w.rect_of(ui.key("root").child("page${d.a.visit}")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert above > 0.0 && std.f32.abs(above + below - port.h) < 0.1
+    // In a low window the end of the page is close.
+    let e = ui.Scene.open<patch_gui.Do>(8192, 1280.0, above + 260.0)
+    let _ = e.step_with(d.a, mut d.sh, ui.OutlineText {}, draw)
+    assert d.a.see_pad(mut e) && !d.a.see_pad(mut e)
+    d.a.write(.Reply, .Focus { on: false })
+    assert !d.a.see_pad(mut e) && d.a.pad_room is .None
+}
+
+test "a name that is scrolled out of sight has no list, and Enter is a new line" {
+    for target in TARGETS {
+        let d = at(target)
+        d.a.write(target, .Insert { text: "a\n".repeat(60) })
+        d.type_in("@")
+        d.load()
+        assert d.list(target) is .Some(_)
+        let r = d.pad(target)
+        d.put(.Wheel { x: r.x + 20.0, y: r.y + 20.0, dx: 0.0, dy: -400.0, phase: .None, momentum_phase: .None, precise: true })
+        assert d.line_y(target) > r.y + r.h && d.is_shut(target) && d.a.mention.dismissed_at is .None
+        // Back in sight it is there again.
+        d.put(.Wheel { x: r.x + 20.0, y: r.y + 20.0, dx: 0.0, dy: 400.0, phase: .None, momentum_phase: .None, precise: true })
+        assert d.list(target) is .Some(_)
+        d.put(.Wheel { x: r.x + 20.0, y: r.y + 20.0, dx: 0.0, dy: -400.0, phase: .None, momentum_phase: .None, precise: true })
+        d.key(.Enter)
+        assert d.text(target).ends_with("a\n@\n") && d.is_shut(target)
+        // Out over the top.
+        let d = at(target)
+        d.type_in("@")
+        d.a.write(target, .Insert { text: "\n".repeat(60) })
+        d.a.write(target, .Climb { down: false, by: .All, extend: false })
+        d.key(.Right)
+        assert d.list(target) is .Some(_)
+        d.put(.Wheel { x: r.x + 20.0, y: r.y + 20.0, dx: 0.0, dy: 400.0, phase: .None, momentum_phase: .None, precise: true })
+        assert d.is_shut(target)
+    }
+}
+
+test "a name that the page is scrolled away from has no list either" {
+    let d = at(.Reply, 1280.0, 400.0)
+    d.type_in("@")
+    d.settle()
+    assert d.list(.Reply) is .Some(_)
+    d.scroll_page(-100_000.0)
+    assert d.line_y(.Reply) > 400.0 && d.is_shut(.Reply)
+    d.key(.Enter)
+    assert d.text(.Reply) == "@\n"
+}
+
+test "a name is written in the place of the whole one that the caret is in" {
+    for target in TARGETS {
+        let d = at(target)
+        d.type_in("hi @alice, you")
+        for _ in 0..8 { d.key(.Left) }
+        d.load()
+        assert d.a.writing(target).body.caret == 6 && d.names()[0] != "Albert"
+        while d.names()[d.row()] != "Albert" { d.key(.Down) }
+        d.key(.Enter)
+        assert d.text(target) == "hi @Albert , you" && d.a.writing(target).body.caret == 11
+        d.undo()
+        assert d.text(target) == "hi @alice, you"
+    }
+    let d = at(.Reply)
+    d.type_in("@alice")
+    for _ in 0..3 { d.key(.Left) }
+    d.load()
+    d.a.act(.PickMention { target: .Reply, login: "Albert" })
+    assert d.text(.Reply) == "@Albert "
+}
+
+test "the other buttons leave the keyboard with the pad" {
+    for target in TARGETS {
+        for button in [ui.Button.Right, .Middle] {
+            let d = at(target)
+            d.type_in("see @")
+            d.load()
+            let row = d.w.rect_of(d.row_id(target, 1)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            let list = d.list(target) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            for at in [(row.x + row.w / 2.0, row.y + row.h / 2.0), (list.x + 3.0, list.y + 3.0)] {
+                d.press(at.0, at.1, button)
+                assert d.text(target) == "see @" && d.a.focused_pad() == .Some(target) && d.w.eph.focus == d.a.pad_id(target) && d.list(target) is .Some(_)
+            }
+            // What is typed still arrives, and so do the keys of the list.
+            d.type_in("al")
+            assert d.text(target) == "see @al"
+            let name = d.names()[0]
+            d.key(.Enter)
+            assert d.text(target) == "see @$name "
+        }
+    }
+}
+
+test "a comment that ends in a name opens for editing without a list" {
+    for from_reply in [false, true] {
+        let d = if from_reply { at(.Reply) } else { open(talk()) }
+        let _ = d.asks_who()
+        let sink = ui.dispatch_prepare(mut d.w)
+        ui.dispatch_enqueue(mut d.w, step(mut d.a, .EditComment { target: .IssueComment, id: "IC_1", raw: "thanks @olive" }, move sink))
+        d.show()
+        assert d.a.focused_pad() == .Some(.Edit) && d.is_shut(.Edit) && d.a.mention_query() is .None && d.asks_who() == 0
+        // Nor when the keyboard goes away and comes back, or the caret moves in the name.
+        d.a.write(.Edit, .Focus { on: false })
+        d.a.write(.Edit, .Focus { on: true })
+        d.a.write(.Edit, .Edit { key: .Move { unit: .Grapheme, right: false, extend: false } })
+        d.a.write(.Edit, .Edit { key: .Move { unit: .Grapheme, right: true, extend: false } })
+        d.show()
+        assert d.is_shut(.Edit) && d.asks_who() == 0
+        // Writing on opens it.
+        d.a.write(.Edit, .Edit { key: .Delete { unit: .Grapheme, right: false } })
+        d.show()
+        assert d.a.edit.text.body.text == "thanks @oliv" && d.list(.Edit) is .Some(_) && d.names() == ["olive"] && d.asks_who() == 1
+    }
+}
+
+test "a reply that was sent leaves the list of the editor as it was" {
+    for closed in [true, false] {
+        let d = at(.Reply)
+        d.type_in("done")
+        d.key(.Enter, CMD)
+        let sent = d.a.compose.send_id
+        assert d.a.is_locked(.Reply)
+        d.a.act(.EditComment { target: .IssueComment, id: "IC_1", raw: "" })
+        d.show()
+        let r = d.pad(.Edit)
+        d.press(r.x + r.w - 4.0, r.y + r.h - 4.0)
+        d.type_in("@")
+        d.key(.Down)
+        if closed { d.key(.Escape) }
+        d.a.report(patch_gui.Report { id: sent, gen: d.a.store.account_gen, outcome: .Commented { at: patch_gui.Place { repo: repo(), number: 7 }, result: .Ok(comment("mona", "IC_9")) } })
+        d.show()
+        assert !d.a.is_locked(.Reply) && d.text(.Reply) == "" && d.text(.Edit) == "@" && d.a.focused_pad() == .Some(.Edit)
+        if closed { assert d.is_shut(.Edit) && d.a.mention.dismissed_at == .Some((.Edit, 0)) } else { assert d.list(.Edit) is .Some(_) && d.row() == 1 }
+    }
+}
+
+test "whoever wrote about the code is in the thread too" {
+    let talk_ = patch.ReviewThread { review: 5, path: "one.rs", line: 1, is_old: false, is_resolved: false, is_outdated: false, hunk: [], comments: [comment("Peter", "RC_1"), comment("vera", "RC_2")] }
+    let d = open(talk(), 1280.0, pull(), 2400.0, [talk_])
+    assert [x.actor.login.clone() for x in d.a.mention_people()] == ["olive", "Peter", "alfred", "vera", "rita", "zed", "quinn", "mona"]
+    assert d.a.mention_people()[3].hint == "Participant"
+}
+
+test "Escape counts before there is anyone to show" {
+    let d = at(.Reply)
+    d.type_in("@bo")
+    assert d.names().len() == 0 && d.a.mention_query() is .Some(_)
+    d.key(.Escape)
+    assert d.a.mention.dismissed_at == .Some((.Reply, 0))
+    d.meet()
+    assert d.is_shut(.Reply) && d.text(.Reply) == "@bo"
+    d.type_in(" @bo")
+    assert d.names() == ["bob"] && d.list(.Reply) is .Some(_)
+}
+
+test "nobody is asked for while a comment is on its way" {
+    // GitHub is asked again after a while, unless nobody needs the answer any more.
+    let who = patch.Query.IssueMeta { repo: repo() }
+    for target in [patch_gui.PadTarget.Reply, .Edit] {
+        let d = at(target)
+        d.type_in("@al")
+        assert d.asks_who() == 1
+        d.a.land(patch.Landed { key: who.key(), result: .Err(.Temporary { why: "busy" }) })
+        assert d.a.store.is_loading(who)
+        d.key(.Enter, CMD)
+        assert d.a.is_locked(target) && !d.a.store.is_loading(who)
+    }
+    let d = at(.Edit)
+    d.type_in("@al")
+    let _ = d.a.store.take_jobs()
+    d.a.land(patch.Landed { key: who.key(), result: .Err(.Temporary { why: "busy" }) })
+    assert d.a.store.is_loading(who)
+    d.a.act(.CancelEdit)
+    assert !d.a.store.is_loading(who)
+}
+
+test "the one on the first row stays chosen too, and the row when they are gone" {
+    let d = at(.Reply)
+    d.type_in("@o")
+    let names = d.names()
+    d.key(.Down)
+    while d.row() != 0 { d.key(.Down) }
+    d.meet()
+    assert d.names()[d.row()] == names[0]
+    // Six others come before the one that was chosen, who still is there.
+    let d = at(.Reply)
+    d.t.events = [.Comment { comment: comment("royal", "IC_4") }]
+    d.a.store.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 7 }.key(), result: .Ok(.Thread { thread: d.t.clone() }) }, 0)
+    d.type_in("@al")
+    assert d.names() == ["royal"]
+    d.key(.Down)
+    assert d.row() == 0
+    d.helpers = ["al1", "al2", "al3", "al4", "al5", "al6", "al7"]
+    d.meet()
+    assert d.names() == ["al1", "al2", "al3", "al4", "al5", "royal"] && d.row() == 5
+    // Gone: the row that was gone to counts, as far as there are any.
+    d.t.events = []
+    d.a.store.land(patch.Landed { key: patch.Query.Thread { repo: repo(), number: 7 }.key(), result: .Ok(.Thread { thread: d.t.clone() }) }, 0)
+    assert d.names().len() == 6 && d.row() == 0
+    d.key(.Enter)
+    assert d.text(.Reply) == "@al1 "
+}
+
+test "in a low window the list is as tall as there is room, and scrolls" {
+    for target in TARGETS {
+        for before in ["", "one\ntwo\nthree\nfour\nfive "] {
+            let d = at(target, 400.0, 250.0)
+            if before != "" { d.a.write(target, .Insert { text: before.clone() }) }
+            d.type_in("@")
+            d.load()
+            d.settle()
+            // The page is where the line shows.
+            let port = d.port()
+            let off = d.line_y(target) - port.y - port.h / 2.0
+            d.scroll_page(off)
+            let n = d.names().len()
+            assert n == 6 && d.list(target) is .Some(_)
+            for i in 0..n + 1 {
+                let r = d.list(target) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                assert r.y >= port.y && r.y + r.h <= port.y + port.h && r.h >= patch_gui.MENTION_ROW + 16.0 && r.h < n.to_f32() * patch_gui.MENTION_ROW
+                // Beside the line, not on it.
+                let y = d.line_y(target)
+                assert r.y >= y + patch_gui.PAD_LEAD || r.y + r.h <= y
+                let row = d.w.rect_of(d.row_id(target, d.row())) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                assert d.row() == i % n && row.h == patch_gui.MENTION_ROW && row.y >= r.y && row.y + row.h <= r.y + r.h
+                d.key(.Down)
+                d.settle()
+            }
+            // The wheel shows the rest of them.
+            let r = d.list(target) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            d.put(.Wheel { x: r.x + 40.0, y: r.y + r.h / 2.0, dx: 0.0, dy: 1000.0, phase: .None, momentum_phase: .None, precise: false })
+            d.settle()
+            let last = d.w.rect_of(d.row_id(target, n - 1)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            assert last.h == patch_gui.MENTION_ROW && last.y + last.h <= r.y + r.h
+            let name = d.names()[n - 1]
+            d.press(last.x + 20.0, last.y + last.h / 2.0)
+            assert d.text(target) == "$before@$name "
+        }
+    }
+}
+
+test "a list that comes back shows the row that is chosen" {
+    let d = at(.Reply, 400.0, 250.0)
+    d.type_in("@")
+    d.load()
+    d.settle()
+    d.scroll_page(d.line_y(.Reply) - d.port().y - d.port().h / 2.0)
+    d.key(.Up)
+    d.settle()
+    assert d.row() == 5
+    d.a.act(.Pop { menu: .App })
+    d.show()
+    d.settle()
+    assert d.list(.Reply) is .None
+    d.key(.Escape)
+    d.settle()
+    let r = d.list(.Reply) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let row = d.w.rect_of(d.row_id(.Reply, 5)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert d.row() == 5 && row.h == patch_gui.MENTION_ROW && row.y >= r.y && row.y + row.h <= r.y + r.h
+}

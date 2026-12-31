@@ -42,6 +42,8 @@ pub fn Sheet.most(g: Sheet, rows: u64) -> f32 { std.num.max(rows.to_f32() * PAD_
 @derive(Eq)
 pub enum Stroke {
     Insert { text: str }
+    /// Puts `text` in the place of what is between two places.
+    Replace { lo: u64, hi: u64, text: str }
     Edit { key: ui.EditKey }
     /// Up or down, by a row, a windowful, or as far as it goes.
     Climb { down: bool, by: Climb, extend: bool }
@@ -208,13 +210,19 @@ priv fn line_around(s: str, at: u64) -> (u64, u64) {
     (lo, hi)
 }
 
+/// Whether it writes something, and doesn't only move about or copy.
+pub fn Stroke.changes(s: Stroke) -> bool {
+    s is .Insert { .. } | .Replace { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo }
+}
+
 /// Does what was asked. A `locked` one can be read and copied from, and not changed.
 pub fn Pad.take(mut p: Pad, move s: Stroke, g: Sheet, locked: bool) -> PadAsk {
-    if locked && s is .Insert { .. } | .Compose { .. } | .Edit { key: .Delete { .. } } | .Edit { key: .Cut } | .Edit { key: .Paste } | .Edit { key: .Undo } | .Edit { key: .Redo } { return .None }
+    if locked && s.changes() { return .None }
     let ask: PadAsk = .None
     let follow = true
     match move s {
         .Insert { text } => { p.dragging = false; p.stop_composing(); p.put(pad_clean(text)) }
+        .Replace { lo, hi, text } => { p.dragging = false; p.stop_composing(); if lo <= hi && hi <= p.text.len() { p.swap(lo, hi, pad_clean(text)) } }
         .Compose { text, caret } => {
             p.dragging = false
             p.composing_at = if caret > text.len() { text.len() } else { caret }
@@ -457,8 +465,21 @@ pub fn pad_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Stroke> {
     if edit == .Pass { .None } else { .Some(.Edit { key: edit }) }
 }
 
-/// Draws a pad and makes it one to write in. What is done to it goes to `target`.
-pub fn pad(target: PadTarget, p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+/// What a key does while the list of people to mention is open. It is `.None` for one that the pad takes as ever.
+pub fn mention_key(key: ui.KeyIn, mods: ui.Mods) -> Option<Do> {
+    // Going back takes the keyboard away, and the list without it would be in the way.
+    if key is .Tab && mods.shift { return .Some(.Dismiss) }
+    if mods.shift || mods.cmd || mods.ctrl || mods.opt { return .None }
+    match key {
+        .Up | .Down => .Some(.MoveMention { down: key is .Down })
+        .Enter | .Tab => .Some(.TakeMention)
+        _ => .None
+    }
+}
+
+/// Draws a pad and makes it one to write in. What is done to it goes to `target`. `list` is where
+/// the list of people to mention is while it is open: the pad stays in reach beside it, and gives it some of the keys.
+pub fn pad(target: PadTarget, p: Pad, g: Sheet, l: Look, key: str, label: str, hint: str, list: ui.Id, mut v: ui.View<Do>) needs { Pictures, Targets } {
     let s = p.shown()
     let bytes = std.bytes.of_str(s)
     let rows = pad_rows(s, g.cols)
@@ -466,7 +487,9 @@ pub fn pad(target: PadTarget, p: Pad, g: Sheet, l: Look, key: str, label: str, h
     let most = g.most(rows.len())
     let top = std.num.clamp(p.top, 0.0, most)
     let font = mono(PAD_PT)
-    let st = v.style(ui.Style { bg: .Some(l.canvas), clip_children: true })
+    let naming = !list.is_none()
+    let on_list = naming && v.hover_within(list)
+    let st = v.style(ui.Style { bg: .Some(l.canvas), radii: .Some(ui.CornerRadii.new(0.0, 0.0, 5.0, 5.0)), clip_children: true, overlay: naming, blocks_input: false })
     v.stack(key, ui.Box { w: .Fixed(g.w), h: .Fixed(h), style: st }) { mut v =>
         let first = (top / PAD_LEAD).to_u64()
         let last = std.num.min(rows.len(), first + (h / PAD_LEAD).to_u64() + 2)
@@ -512,11 +535,12 @@ pub fn pad(target: PadTarget, p: Pad, g: Sheet, l: Look, key: str, label: str, h
             .Up { button: .Left } | .Cancel => if dragging { .Send(.Write { target, stroke: .Release }) } else { .Pass }
             // At either end the page scrolls instead.
             .Wheel { dy, .. } => if dy < 0.0 && top > 0.0 || dy > 0.0 && top < most { .Send(.Write { target, stroke: .Wheel { dy } }) } else { .Pass }
-            .Key { key, .. } => if pad_key(key, e.mods) is .Some(stroke) { .Send(.Write { target, stroke }) } else { .Pass }
+            .Key { key, .. } => if naming && mention_key(key, e.mods) is .Some(act) { .Send(move act) } else if pad_key(key, e.mods) is .Some(stroke) { .Send(.Write { target, stroke }) } else { .Pass }
             .Text { text } => .Send(.Write { target, stroke: .Insert { text } })
             .Composing { text, caret } => .Send(.Write { target, stroke: .Compose { text, caret } })
             .Focus => .Send(.Write { target, stroke: .Focus { on: true } })
-            .Blur => .Send(.Write { target, stroke: .Focus { on: false } })
+            // A press on the list gives the keyboard back.
+            .Blur => if on_list { .Take } else { .Send(.Write { target, stroke: .Focus { on: false } }) }
             _ => .Pass
         }
     }

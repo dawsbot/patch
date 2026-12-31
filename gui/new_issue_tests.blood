@@ -379,46 +379,61 @@ test "a long description scrolls with its caret, and then the page does" {
     assert d.a.draft.text.body.top == end
 }
 
-test "the preview is GitHub's, and asked for once" {
-    let d = open_form(1280.0)
-    d.click("main", ["write", "tabs", "Preview"])
-    assert d.says("Nothing to preview") && d.a.errands.len() == 0
-    d.click("main", ["write", "tabs", "Write"])
-    // Back to writing gives the description the keyboard.
-    d.type_in("**hi**")
-    assert d.body() == "**hi**"
-    d.click("main", ["write", "tabs", "Preview"])
-    assert d.a.running == 1 && d.a.draft.text.drawn is .Loading && d.find("main", ["write", "drawn", "bones"]) is .Some(_)
-    d.answer(.Ok("<p><strong>hi</strong></p>"))
-    assert d.a.running == 0 && d.a.draft.text.drawn is .Ready { doc } && doc.blocks.len() == 1
-    // Nothing changed, so nothing is asked.
-    d.click("main", ["write", "tabs", "Write"])
-    d.click("main", ["write", "tabs", "Preview"])
-    assert d.a.errands.len() == 0
-    d.click("main", ["write", "tabs", "Write"])
-    d.type_in("!")
-    d.click("main", ["write", "tabs", "Preview"])
-    d.answer(.Err(.Offline))
-    assert d.says("Couldn't load the preview") && d.body() == "**hi**!"
-    // Asking again after it failed.
-    d.click("main", ["write", "tabs", "Preview"])
-    assert d.a.errands.len() == 1
-    d.answer(.Ok("<!-- nothing -->"))
-    assert d.says("Nothing to preview")
+/// The words of the description's preview, as they are laid out before the next frame. Nothing when the
+/// frame would have none. Spaces aren't laid out, so the words run together.
+fn Desk.preview(mut d: Desk) -> str needs { ui.WindowHost } {
+    let ruler = patch_gui.Ruler.new()
+    let _ = d.a.prepare(mut ruler, ui.Window.headless(.Dark))
+    d.show()
+    let out = ""
+    if d.a.laid.get_view("preview") is .Some(l) { for m in l.marks { if m is .Words { text, .. } { out.push(text) } } }
+    out
 }
 
-test "a preview that comes late is not shown" {
-    let d = open_form(1280.0)
-    d.a.write(.NewIssue, .Insert { text: "one" })
-    d.a.act(.Preview { target: .NewIssue, on: true })
-    let late = std.mem.take(mut d.a.errands)
-    d.a.act(.Preview { target: .NewIssue, on: false })
-    d.a.write(.NewIssue, .Insert { text: " two" })
-    d.a.act(.Preview { target: .NewIssue, on: true })
-    for e in late { provide { Saying(.Ok("<p>one</p>")) } { d.a.report(e.run()) } }
-    assert d.a.draft.text.drawn is .Loading && d.a.running == 1
-    d.answer(.Ok("<p>one two</p>"))
-    assert d.a.draft.text.drawn is .Ready { .. } && d.a.running == 0
+test "a plain preview is there at once, without GitHub" {
+    provide { ui.WindowHost } {
+        let d = open_form(1280.0)
+        d.click("main", ["write", "tabs", "Preview"])
+        assert d.says("Nothing to preview") && d.a.errands.len() == 0
+        d.click("main", ["write", "tabs", "Write"])
+        // Back to writing gives the description the keyboard.
+        d.type_in("**hi**")
+        assert d.body() == "**hi**"
+        d.click("main", ["write", "tabs", "Preview"])
+        assert d.a.running == 0 && d.a.errands.len() == 0 && d.a.draft.text.drawn_refined && d.a.draft.text.drawn is .Ready { doc } && doc.blocks.len() == 1
+        assert d.preview() == "hi" && d.find("main", ["write", "drawn", "preview"]) is .Some(_) && !d.says("Nothing to preview")
+        // Without its text there is nothing left of it.
+        d.click("main", ["write", "tabs", "Write"])
+        for _ in 0..6 { d.key(.Backspace, ui.Mods {}) }
+        d.click("main", ["write", "tabs", "Preview"])
+        assert d.body() == "" && d.says("Nothing to preview") && d.preview() == "" && d.a.draft.text.drawn is .None && d.a.errands.len() == 0
+    }
+}
+
+test "GitHub draws a preview again when it knows more, and once" {
+    provide { ui.WindowHost } {
+        let d = open_form(1280.0)
+        d.click("main", ["write", "Description"])
+        d.type_in("Fixes #42")
+        d.click("main", ["write", "tabs", "Preview"])
+        assert d.a.running == 1 && d.a.errands.len() == 1 && d.preview() == "Fixes#42" && !d.a.draft.text.drawn_refined
+        d.answer(.Ok("<p>Fixes <a href=\"https://github.com/a/b/issues/42\">the crash</a></p>"))
+        assert d.a.running == 0 && !d.a.laid.contains("preview") && d.preview().contains("thecrash") && d.a.draft.text.drawn_refined
+        // Nothing changed, so nothing is asked.
+        d.click("main", ["write", "tabs", "Write"])
+        d.click("main", ["write", "tabs", "Preview"])
+        assert d.a.errands.len() == 0 && d.preview().contains("thecrash")
+        d.click("main", ["write", "tabs", "Write"])
+        d.type_in("!")
+        d.click("main", ["write", "tabs", "Preview"])
+        d.answer(.Err(.Offline))
+        assert d.preview() == "Fixes#42!" && d.a.running == 0 && d.body() == "Fixes #42!"
+        // Asking again after it failed.
+        d.click("main", ["write", "tabs", "Preview"])
+        assert d.a.errands.len() == 1 && d.preview() == "Fixes#42!"
+        d.answer(.Ok("<!-- nothing -->"))
+        assert d.says("Nothing to preview")
+    }
 }
 
 test "labels and assignees are ticked in their lists" {

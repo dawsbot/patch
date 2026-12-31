@@ -101,9 +101,15 @@ pub fn App.settle_pads(mut a: App) {
 
 /// Where a pad is in the window.
 pub fn App.pad_id(a: App, target: PadTarget) -> ui.Id {
+    let box = a.write_id(target)
+    if box.is_none() { box } else { box.child(target.label()) }
+}
+
+/// Where the box is that a pad is in, with its tabs.
+pub fn App.write_id(a: App, target: PadTarget) -> ui.Id {
     let main_ = a.thread_id().child("cols").child("main")
     let at = match target {
-        .NewIssue => return a.in_form("Description")
+        .NewIssue => return a.in_form("write")
         .Reply => main_.child("compose").child("box")
         .Edit => match a.spot(a.edit.id) {
             .None => return ui.Id.none()
@@ -112,7 +118,7 @@ pub fn App.pad_id(a: App, target: PadTarget) -> ui.Id {
             .Inner { k, i } => main_.child("t$k").child("open").child("b$i").child("edit")
         }
     }
-    at.child("write").child(target.label())
+    at.child("write")
 }
 
 priv fn App.thread_id(a: App) -> ui.Id { ui.key("root").child("page${a.visit}").child("in").child("thread") }
@@ -133,13 +139,21 @@ pub fn App.focused_pad(a: App) -> Option<PadTarget> {
     .None
 }
 
+/// Whether what is written in a pad is on its way, and stays as it is.
+pub fn App.is_locked(a: App, target: PadTarget) -> bool {
+    match target { .NewIssue => a.draft.sending, .Reply => a.compose.sending != .None, .Edit => a.edit.sending }
+}
+
 /// Takes the keyboard from a pad.
 priv fn App.let_go(mut a: App, target: PadTarget) {
     if !a.writing(target).body.focused { return }
+    let asked = a.mention_query() is .Some(_)
+    a.forget_mention(target)
     let g = a.sheet(target)
     let w = a.swap_writing(target, Writing {})
     let _ = w.body.take(.Focus { on: false }, g, false)
     let _ = a.swap_writing(target, move w)
+    a.ask_mentions(asked)
 }
 
 /// A pad that went away doesn't have the keyboard when it comes back.
@@ -158,6 +172,8 @@ pub fn App.new_writing(mut a: App, move body: Pad = Pad {}) -> Writing {
 pub fn App.paste(mut a: App, target: PadTarget, seq: u64, move text: str) -> bool {
     if text.is_empty() || seq == 0 || a.writing(target).seq != seq { return false }
     a.write(target, .Insert { text })
+    // The text may have been turned over since.
+    if a.writing(target).preview { a.preview(target, true) }
     true
 }
 
@@ -167,11 +183,23 @@ pub fn App.write(mut a: App, target: PadTarget, move stroke: Stroke) {
     if stroke is .Press { .. } && !a.writing(target).body.focused { a.write(target, .Focus { on: true }) }
     if stroke is .Focus { on: true } { for other in PADS { if other != target { a.let_go(other) } } }
     let g = a.sheet(target)
+    let locked = a.is_locked(target)
+    let was = mention_at(a.writing(target).body, locked)
+    let asked = a.mention_query() is .Some(_)
+    let typed = stroke is .Insert { text } && text.ends_with("@")
+    let changed = stroke.changes()
+    let turned = stroke is .Focus { on } && on != a.writing(target).body.focused
+    // Where the pad is isn't known until the window has shown it with the keyboard.
+    if turned { a.forget_mention(target); a.pad_room = .None }
     let ask = match target {
-        .NewIssue => a.draft.text.body.take(move stroke, g, a.draft.sending)
-        .Reply => a.compose.text.body.take(move stroke, g, a.compose.sending != .None)
-        .Edit => a.edit.text.body.take(move stroke, g, a.edit.sending)
+        .NewIssue => a.draft.text.body.take(move stroke, g, locked)
+        .Reply => a.compose.text.body.take(move stroke, g, locked)
+        .Edit => a.edit.text.body.take(move stroke, g, locked)
     }
+    // Nobody names anyone by opening a comment that ends in a name.
+    if turned && target == .Edit && a.edit.text.body.focused && a.edit.text.body.text == a.edit.was { a.hush_mention(.Edit) }
+    a.follow_mention(target, was, typed, changed)
+    a.ask_mentions(asked)
     match move ask {
         .None => {}
         .Copy { text } => a.chores.push(.Copy { text })
@@ -188,33 +216,52 @@ priv fn App.swap_writing(mut a: App, target: PadTarget, move w: Writing) -> Writ
     }
 }
 
-/// Turns a text over. GitHub draws it, so only when it changed since the last time.
+/// Turns a text over. It is drawn here at once. GitHub draws it again only when something in it needs
+/// that, as a mention does, and only once.
 pub fn App.preview(mut a: App, target: PadTarget, on: bool) {
     if target == .Edit && a.edit.id.is_empty() { return }
     if on { a.let_go(target) }
     let repo = if target == .NewIssue { a.draft.repo.clone() } else { a.compose.repo.clone() }
     let w = a.swap_writing(target, Writing {})
     w.preview = on
-    if !on { a.focus = .Pad { target } } else if repo is .Some(r) {
-        let is_done = w.drawn is .Ready { .. } | .Loading && w.drawn_of == w.body.text
-        if !w.body.text.trim().is_empty() && !is_done {
-            w.drawn = .Loading
-            w.drawn_of = w.body.text.clone()
+    if !on {
+        a.focus = .Pad { target }
+    } else if w.body.text.trim().is_empty() {
+        w.put_drawn(.None)
+        let _ = a.laid.remove(target.paper())
+    } else if repo is .Some(r) {
+        if !w.is_drawn() {
+            w.put_drawn(.Ready { doc: patch.render_markdown_local(r, w.body.text) })
             let _ = a.laid.remove(target.paper())
-            w.draw_id = a.run(.Draw { target, repo: r.clone(), text: w.body.text.clone() })
+        }
+        if !w.drawn_refined && w.draw_id == 0 {
+            if patch.needs_github_markdown(w.body.text) { w.draw_id = a.run(.Draw { target, repo: r.clone(), text: w.body.text.clone() }) } else { w.drawn_refined = true }
         }
     }
     let _ = a.swap_writing(target, move w)
 }
 
-/// Shows what GitHub drew, unless it is of an older text.
+/// Whether what is drawn is of the text as it is now.
+priv fn Writing.is_drawn(w: Writing) -> bool { w.drawn is .Ready { .. } && w.drawn_of == w.body.text }
+
+/// Takes a first drawing of the text, or none. Whatever GitHub is still drawing is of an older one.
+priv fn Writing.put_drawn(mut w: Writing, move drawn: Drawn) {
+    w.drawn_of = if drawn is .None { "" } else { w.body.text.clone() }
+    w.drawn = move drawn
+    w.drawn_refined = false
+    w.draw_id = 0
+}
+
+/// Shows what GitHub drew, unless it is of an older text. When GitHub couldn't, what was drawn here
+/// stays, and the next look at it asks again.
 pub fn App.show_drawn(mut a: App, target: PadTarget, id: u64, move result: Result<patch.Doc, patch.ApiError>) {
     let w = a.swap_writing(target, Writing {})
     if id == w.draw_id {
-        let _ = a.laid.remove(target.paper())
-        w.drawn = match move result {
-            .Ok(doc) => .Ready { doc }
-            .Err(e) => .Failed { why: e.message() }
+        w.draw_id = 0
+        if w.is_drawn() && move result is .Ok(doc) {
+            w.drawn = .Ready { doc }
+            w.drawn_refined = true
+            let _ = a.laid.remove(target.paper())
         }
     }
     let _ = a.swap_writing(target, move w)
@@ -399,6 +446,8 @@ priv fn App.start_sending(mut a: App, what: Sending) {
     a.compose.error = ""
     a.compose.why = ""
     a.menu = .None
+    // It is locked now, and needs nobody to mention.
+    a.ask()
 }
 
 /// Adds what was written, and only if that worked closes or reopens the thread.
@@ -457,12 +506,13 @@ pub fn App.edit_comment(mut a: App, target: patch.CommentTarget, id: str, raw: s
 pub fn App.save_edit(mut a: App) {
     let .Some(at) = a.here() else { return }
     if !a.edit.is_ready() || a.is_changing(a.edit.id) || a.spot(a.edit.id) == .None { return }
-    if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; return }
+    if a.edit.text.body.text == a.edit.was { a.edit = Edit {}; a.ask(); return }
     a.edit.sending = true
     a.edit.error = ""
     let id = a.run(.Edit { at, target: a.edit.target, id: a.edit.id.clone(), body: a.edit.text.body.text.clone() })
     a.edit.send_id = id
     a.edits.push(Editing { errand: id, id: a.edit.id.clone() })
+    a.ask()
 }
 
 /// Deletes a comment, once its menu has asked.
@@ -473,7 +523,7 @@ pub fn App.delete_comment(mut a: App, target: patch.CommentTarget, id: str) {
     let .Some(at) = a.here() else { return }
     if !asked || id.is_empty() || !(target is .IssueComment | .ReviewComment) || a.is_changing(id) { return }
     a.forget_trouble(id)
-    if a.edit.id == id { a.edit = Edit {} }
+    if a.edit.id == id { a.edit = Edit {}; a.ask() }
     a.deleting.push(id.clone())
     let _ = a.run(.Delete { at, target, id: id.clone() })
 }
@@ -550,6 +600,7 @@ priv fn App.doubt(mut a: App, at: Place, state_changed: bool) {
 /// The text was sent. Its pad keeps the keyboard, and the thread its composer.
 priv fn App.clear_reply(mut a: App) {
     let focused = a.compose.text.body.focused
+    a.forget_mention(.Reply)
     a.compose.text = a.new_writing(Pad { focused })
     let _ = a.laid.remove(PadTarget.Reply.paper())
 }

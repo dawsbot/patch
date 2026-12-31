@@ -58,6 +58,14 @@ pub fn on_act(mut v: ui.View<Do>, move act: Do) {
     v.on_input_masked(ui.InputMask.of(.Down)) { move _e => .Pass }
 }
 
+/// Makes the last thing drawn a button that acts as soon as it is pressed, for what may be gone before the
+/// button is let go. Any press takes the keyboard, so the other buttons do `other` to give it back.
+pub fn on_down(mut v: ui.View<Do>, move act: Do, move other: Do) {
+    // For a screen reader, which presses without a pointer.
+    v.on_click(act.clone())
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { button: .Left, .. } { .Send(act.clone()) } else { .Send(other.clone()) } }
+}
+
 /// Makes the last thing drawn a button, and tells `Targets` what it loads ahead of time if any.
 /// A `.Page` prefetch opts out of file and subfolder views when `rule == .Follow`; `.Force` overrides it.
 pub fn on_act_prefetch(mut v: ui.View<Do>, move act: Do, move prefetch: Prefetch) needs { Targets } {

@@ -7,6 +7,8 @@ pub enum Do {
     Go { page: patch.Page }
     Back
     Forward
+    /// Two fingers moved sideways on a trackpad, `dx` points at `at` nanoseconds.
+    Swipe { dx: f32, at: u64 }
     /// Follow a link in a document on this page.
     Follow { href: str }
     /// Open an address in the browser.
@@ -82,6 +84,14 @@ pub enum Do {
     DeleteComment { target: patch.CommentTarget, id: str }
     /// Add a reaction to a comment, or take it back.
     React { id: str, kind: patch.ReactionKind }
+    /// Go up or down the list of people to mention.
+    MoveMention { down: bool }
+    /// Mention whoever is chosen there.
+    TakeMention
+    /// Mention someone, in the place of what is typed of their name.
+    PickMention { target: PadTarget, login: str }
+    /// Go on writing in a pad.
+    Resume { target: PadTarget }
 }
 
 @derive(Copy, Eq)
@@ -115,6 +125,9 @@ pub struct App {
     pub page: patch.Page
     pub back: Vec<patch.Page>
     pub forward: Vec<patch.Page>
+    pub swipe: Swipe
+    /// Whether the page was scrolled up or down since the last sideways scroll. Noted while drawing.
+    pub crossed: std.cell.Cell<bool>
     pub theme_mode: ThemeMode
     /// Whether the system is dark, as far as is known.
     pub system_dark: bool
@@ -202,6 +215,10 @@ pub struct App {
     pub trouble: Trouble
     /// The number of the last editor that was opened.
     pub pad_seq: u64
+    /// The list of people to mention.
+    pub mention: MentionState
+    /// How far the pad with the keyboard is from the top of the page's window, and how far its top is from the bottom.
+    pub pad_room: Option<(f32, f32)>
 }
 
 @derive(Copy, Eq)
@@ -224,13 +241,13 @@ pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) ->
 /// The app at a page, seeded with unexpired persistent disk cache entries before the initial `ask`.
 pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: u64, disk_entries: Vec<(str, u64)>, wall_now_ms: u64) -> App {
     let a = App {
-        store: patch.Store.new(), page: page.clone(), back: [], forward: [], theme_mode: .Auto, system_dark, dark: system_dark,
+        store: patch.Store.new(), page: page.clone(), back: [], forward: [], swipe: Swipe {}, crossed: std.cell.Cell.new(false), theme_mode: .Auto, system_dark, dark: system_dark,
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
         scroll: 0.0, scrolled: 0.0, long_top: 0.0, laid: Map.new(), rows: Map.new(), pictures: Map.new(), update: .Idle, update_checked: 0, restart_failed: false, auth: patch.GhConfig {}, auth_pinned: "", auth_switching: "", auth_error: "", auth_id: 0, auth_token_refused: false, adv: 7.2, chores: [], visit: 0, copied: "",
         draft: Draft {}, errands: [], running: 0, errand: 0, focus: .None,
-        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0,
+        compose: Composer {}, edit: Edit {}, menu_on: "", confirm: false, toggles: [], deleting: [], edits: [], turns: [], trouble: Trouble {}, pad_seq: 0, mention: MentionState {}, pad_room: .None,
     }
     if disk_entries.len() > 0 { a.store.seed_disk(disk_entries, now_ms, wall_now_ms) }
     a.start_draft()
@@ -248,6 +265,7 @@ pub fn App.reset_for_account_switch(mut a: App, me: Option<patch.Answer>) {
     a.draft = Draft {}
     a.compose = Composer {}
     a.edit = Edit {}
+    a.mention = MentionState {}
     a.toggles.clear()
     a.deleting.clear()
     a.edits.clear()
@@ -287,6 +305,8 @@ pub fn App.page_wants(a: App) -> Vec<patch.Query> {
     if !a.file_words.is_empty() && a.page is .Code { repo, rev, .. } | .File { repo, rev, .. } {
         qs.push(.Paths { repo: repo.clone(), rev: rev.clone() })
     }
+    // Whoever is in the thread shows meanwhile.
+    if a.page is .Thread { repo, .. } && a.mention_query() is .Some(_) { qs.push(.IssueMeta { repo: repo.clone() }) }
     qs
 }
 
@@ -327,7 +347,7 @@ pub fn App.menu_visible(a: App) -> bool {
 }
 
 /// Whether something is open that a click beside it closes.
-pub fn App.is_floating(a: App) -> bool { a.menu_visible() || a.is_finding() }
+pub fn App.is_floating(a: App) -> bool { a.menu_visible() || a.is_finding() || a.mentions() is .Some(_) }
 
 /// Asks for whatever the page still needs.
 pub fn App.ask(mut a: App) {
@@ -367,6 +387,7 @@ pub fn App.set_menu(mut a: App, menu: Menu) {
 /// Between the tabs of one pull request, the views of one file: nothing else changes.
 pub fn App.arrive(mut a: App) {
     a.set_menu(.None)
+    a.mention = MentionState {}
     a.visit += 1
     a.visit_epoch += 1
     a.scroll = 0.0
@@ -421,6 +442,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.back.push(std.mem.replace(mut a.page, move last))
             a.arrive()
         }
+        .Swipe { dx, at } => a.swipe_by(dx, at)
         .Follow { href } => {
             if patch.is_section(href) {
                 if a.section(href) is .Some(y) { a.chores.push(.Top { offset: y }) }
@@ -439,8 +461,9 @@ pub fn App.act(mut a: App, move act: Do) {
             a.draft.find = ""
             a.ask()
         }
-        .Shut => { a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
+        .Shut => { if a.dismiss_mention() { return }; a.set_menu(.None); a.confirm = false; a.go_words = ""; a.file_words = ""; a.ask() }
         .Dismiss => {
+            if a.dismiss_mention() { return }
             // What is typed under "Go to file" is all that keeps its results open.
             if !a.menu_visible() { a.file_words = "" }
             a.set_menu(.None)
@@ -530,10 +553,14 @@ pub fn App.act(mut a: App, move act: Do) {
         .Quote { raw } => a.quote(raw)
         .EditComment { target, id, raw } => a.edit_comment(target, id, raw)
         .SaveEdit => a.save_edit()
-        .CancelEdit => if !a.edit.sending { a.edit = Edit {} }
+        .CancelEdit => if !a.edit.sending { a.forget_mention(.Edit); a.edit = Edit {}; a.ask() }
         .AskDelete => a.confirm = true
         .DeleteComment { target, id } => a.delete_comment(target, id)
         .React { id, kind } => a.react(id, kind)
+        .MoveMention { down } => a.move_mention(down)
+        .TakeMention => a.take_mention()
+        .PickMention { target, login } => a.pick_mention(target, login)
+        .Resume { target } => a.focus = .Pad { target }
     }
 }
 

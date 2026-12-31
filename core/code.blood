@@ -48,6 +48,37 @@ pub fn language_of(path: str) -> str {
     }
 }
 
+/// Resolves a Markdown fence language name (like `rust`, `ts`, `go`, `dockerfile`) to a `syntax`
+/// lexer name, or `""` when unrecognized.
+pub fn highlight_language(lang: str) -> str {
+    let low = std.text.ascii_lower_str(lang.trim())
+    if low.is_empty() { return "" }
+    if syntax.lang_from_name(low) != .Plain { return low }
+    let by_name = language_of(low)
+    if !by_name.is_empty() && syntax.lang_from_name(by_name) != .Plain { return by_name }
+    let by_ext = language_of("x.$low")
+    if !by_ext.is_empty() && syntax.lang_from_name(by_ext) != .Plain { return by_ext }
+    match low {
+        "golang" | "csharp" | "c#" | "ruby" | "elixir" | "haskell" | "erlang" | "ocaml" | "clojure" | "perl" | "julia" | "groovy" => "generic"
+        "powershell" | "shellsession" | "sh-session" | "dos" | "cmd" => "sh"
+        _ => ""
+    }
+}
+
+/// Highlights already-split, untabbed lines using a Markdown fence language name.
+pub fn highlight_lines(move lines: Vec<CodeLine>, lang: str) -> Vec<CodeLine> {
+    let resolved = highlight_language(lang)
+    if resolved.is_empty() { return move lines }
+    let lexer = syntax.start(resolved)
+    let out: Vec<CodeLine> = []
+    for line in move lines {
+        let tones: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line.text, mut tones)
+        out.push(CodeLine { text: line.text.clone(), tones })
+    }
+    out
+}
+
 /// Splits a file into highlighted lines.
 pub fn highlight(src: str, path: str) -> Vec<CodeLine> {
     let lexer = syntax.start(language_of(path))

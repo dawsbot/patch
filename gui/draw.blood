@@ -25,6 +25,8 @@ pub fn draw(a: App, mut v: ui.View<Do>) needs { Pictures, Targets } {
             }
         }
     }
+    // A scroll can't listen for input itself, so the window around it hears the swipe.
+    on_swipe(a, mut v)
 }
 
 /// Listens for the keys that zoom, whatever has the keyboard.

@@ -1,0 +1,272 @@
+namespace patch.preview_tests
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+fn shape(blocks: Vec<patch.Block>) -> str {
+    let out = ""
+    for b in blocks {
+        if out.len() > 0 { out.push(" ") }
+        match b {
+            .Heading { level, text, .. } => out.push("h$level(${inline(text)})")
+            .Para { side, text } => out.push(if side == .Center { "center(${inline(text)})" } else { "p(${inline(text)})" })
+            .Code { lines } => {
+                out.push("code(")
+                for i in 0..lines.len() {
+                    if i > 0 { out.push("|") }
+                    out.push(lines[i].text)
+                }
+                out.push(")")
+            }
+            .List { ordered, items, start } => {
+                out.push(if ordered { "ol$start[" } else { "ul[" })
+                for i in items {
+                    match i.task {
+                        .Some(true) => out.push("x:")
+                        .Some(false) => out.push("o:")
+                        .None => {}
+                    }
+                    out.push(shape(i.blocks))
+                    out.push(";")
+                }
+                out.push("]")
+            }
+            .Quote { blocks: inner } => out.push("quote(${shape(inner)})")
+            .Alert { kind, blocks: inner } => out.push("$kind(${shape(inner)})")
+            .Table { rows } => {
+                out.push("table(")
+                for r in rows { for c in r { out.push("${inline(c.text)},") }; out.push("/") }
+                out.push(")")
+            }
+            .Rule => out.push("rule")
+            .Details { summary, blocks: inner, .. } => out.push("details(${inline(summary)}: ${shape(inner)})")
+            .Video { url, title, .. } => out.push("video($title<$url>)")
+        }
+    }
+    out
+}
+
+fn inline(text: Vec<patch.Inline>) -> str {
+    let out = ""
+    for t in text {
+        match t {
+            .Text { text: s, marks, link } => {
+                if marks & patch.BOLD != 0 { out.push("*") }
+                if marks & patch.ITALIC != 0 { out.push("_") }
+                if marks & patch.CODE != 0 { out.push("`") }
+                if marks & patch.STRIKE != 0 { out.push("~") }
+                out.push(s)
+                if !link.is_empty() { out.push("<$link>") }
+            }
+            .Image { url, .. } => out.push("!$url")
+            .Chip { name, .. } => out.push("[$name]")
+            .Break => out.push("\\")
+        }
+    }
+    out
+}
+
+fn local(text: str) -> str { shape(patch.render_markdown_local(repo(), text).blocks) }
+
+test "empty and whitespace markdown render to an empty document" {
+    assert patch.render_markdown_local(repo(), "").is_empty()
+    assert patch.render_markdown_local(repo(), "   \n\t\r\n  ").is_empty()
+}
+
+test "local GFM renders headings, emphasis, strike, inline code, links and images" {
+    assert local("# Title\n\nHello **bold** _italic_ `code` ~~gone~~ [site](https://example.com) ![pic](https://example.com/a.png)")
+        == "h1(Title) p(Hello *bold _italic `code ~gone site<https://example.com> !https://example.com/a.png)"
+    assert local("Visit https://example.com/docs for info.")
+        == "p(Visit https://example.com/docs<https://example.com/docs> for info.)"
+}
+
+test "local GFM renders bullet, ordered, nested, and task lists" {
+    assert local("- one\n- two\n\n3. third\n4. fourth") == "ul[p(one);p(two);] ol3[p(third);p(fourth);]"
+    assert local("- [x] done\n- [ ] todo\n- plain") == "ul[x:p(done);o:p(todo);p(plain);]"
+    // A plain parent item wrapping a nested task list must not inherit the child's checkbox.
+    assert local("- parent\n  - [x] child") == "ul[p(parent) ul[x:p(child);];]"
+    // Multibyte UTF-8 immediately inside list item inline tags must not hit a UTF-8 slice boundary.
+    assert local("- *😊*\n- *💡*\n- [x] 💡") == "ul[p(_😊);p(_💡);x:p(💡);]"
+}
+
+test "local GFM renders tables with alignment and horizontal rules" {
+    let md_src = "| Name | Count |\n| :--- | ---: |\n| alpha | `42` |\n\n---"
+    let doc = patch.render_markdown_local(repo(), md_src)
+    assert shape(doc.blocks) == "table(Name,Count,/alpha,`42,/) rule"
+    let .Table { rows } = doc.blocks[0] else { assert false; return }
+    assert rows.len() == 2 && rows[0][0].head && rows[0][0].side == .Left && rows[0][1].side == .Right
+    assert !rows[1][0].head && rows[1][1].side == .Right
+}
+
+test "local GFM highlights fenced code blocks when language is recognized" {
+    let doc = patch.render_markdown_local(repo(), "```rust\nlet x = 42;\n```\n\n```plain\nhello\n```")
+    assert doc.blocks.len() == 2
+    let .Code { lines } = doc.blocks[0] else { assert false; return }
+    assert lines.len() == 1 && lines[0].text == "let x = 42;"
+    let saw_keyword = false
+    for t in lines[0].tones {
+        if t.tone == .Keyword { saw_keyword = true }
+    }
+    assert saw_keyword
+
+    let .Code { lines: plain_lines } = doc.blocks[1] else { assert false; return }
+    assert plain_lines.len() == 1 && plain_lines[0].text == "hello"
+
+    // Generic-mapped languages like Go also get highlighted locally.
+    let go_doc = patch.render_markdown_local(repo(), "```go\nfunc main() { return }\n```")
+    let .Code { lines: go_lines } = go_doc.blocks[0] else { assert false; return }
+    let saw_go_kw = false
+    for t in go_lines[0].tones {
+        if t.tone == .Keyword { saw_go_kw = true }
+    }
+    assert saw_go_kw
+}
+
+test "local GFM promotes GitHub Alert blockquotes while keeping normal quotes" {
+    assert local("> Regular quote") == "quote(p(Regular quote))"
+    assert local("> [!NOTE] Same line stays a quote") == "quote(p([!NOTE] Same line stays a quote))"
+    assert local("> [!NOTE]\n> Useful info") == "AlertKind.Note(p(Useful info))"
+    assert local("> [!tip]\n> Lowercase works too") == "AlertKind.Tip(p(Lowercase works too))"
+    assert local("> [!IMPORTANT]\n>\n> Separate paragraph") == "AlertKind.Important(p(Separate paragraph))"
+    assert local("> [!WARNING]  \n> **Careful** here") == "AlertKind.Warning(p(*Careful here))"
+    assert local("> [!CAUTION]\n> - one\n> - two") == "AlertKind.Caution(ul[p(one);p(two);])"
+    assert local("- item\n\n  > [!NOTE]\n  > Nested alert") == "ul[p(item) AlertKind.Note(p(Nested alert));]"
+}
+
+test "needs_github_markdown is false for empty text and plain GFM" {
+    for plain in [
+        "",
+        "   \n\t  ",
+        "# Heading\n\n## 2. Subheading",
+        "Plain paragraph with **bold**, _italic_, ~~strike~~, and [a link](https://example.com/docs).",
+        "- [x] Done\n- [ ] Todo\n\n1. First\n2. Second",
+        "| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | b | c |",
+        "> Just a blockquote\n> with two lines",
+        "> [!NOTE]\n> Local alerts need no network call!",
+        "Contact alice@example.com or bob.smith+tag@sub.example.org.",
+        "Emails foo@bar.com, a.b@c.com, foo_bar@baz.com, and foo_@baz.com are not mentions.",
+        "Identifier a#1, foo_#42, and #42_foo are not issue refs.",
+        "Meeting at 12:30:45 or 12:34:56 — check `std::io::Error`, :hover::before, and Vec<u8> / Option<T> / Foo<A>.",
+        "Word deafbed and pure number 12345678 and short hex a1b2c3 are not commit SHAs.",
+        "Check https://example.com/assets/a1b2c3d4.png and https://example.com/page#123.",
+        "Math: 1 < 2 and 3 > 1, autolink <https://example.com> and <alice@example.com>.",
+        "Escaped image \\![pic](https://example.org/a.png) and stray ![ without close.",
+        "UTF-8 emoji 🎉 and café naïve résumé",
+    ] {
+        assert !patch.needs_github_markdown(plain)
+    }
+}
+
+test "needs_github_markdown ignores syntax inside inline code and fenced code blocks" {
+    assert !patch.needs_github_markdown("Use `#123`, `@alice`, `:rocket:`, `GH-12`, `a1b2c3d`, `JIRA-123`, `![pic](https://example.org/a.png)`, and `<kbd>x</kbd>`.")
+    assert !patch.needs_github_markdown("Use ``#123 `@alice` :tada:`` inside double backticks.")
+    assert !patch.needs_github_markdown("```rust\n// Fixes #42 by @alice :rocket: a1b2c3d\n// https://github.com/a/b/issues/1\n// GHSA-xxxx-xxxx-xxxx JIRA-123\n// ![pic](https://example.org/a.png)\n```\nPlain text after.")
+    assert !patch.needs_github_markdown("~~~\n#42 @alice :+1:\n~~~\nPlain text after.")
+    assert !patch.needs_github_markdown("Inline spanning\n`two\n#42` lines.")
+    // Backtick on one line with closing backticks is inline code, not a fence opener, so trailing #42 is detected.
+    assert patch.needs_github_markdown("```inline``` then #42")
+    // Unclosed backtick must not swallow the rest of the document.
+    assert patch.needs_github_markdown("Unclosed `tick and #42")
+}
+
+test "needs_github_markdown tracks container context for fenced code blocks" {
+    // Fenced block opened on a list marker ignores #42 inside and closes cleanly before trailing #42.
+    assert !patch.needs_github_markdown("- ```\n  #42\n  ```\nPlain text.")
+    assert patch.needs_github_markdown("- ```\n  #42\n  ```\nReal #99")
+    assert !patch.needs_github_markdown("1. ```rust\n   #42\n   ```\nPlain text.")
+    assert patch.needs_github_markdown("1) ```\n   #42\n   ```\nReal #99")
+    assert !patch.needs_github_markdown("  * ~~~\n    #42\n    ~~~\nPlain text.")
+    assert !patch.needs_github_markdown("> - ```\n>   #42\n>   ```\nPlain text.")
+    assert patch.needs_github_markdown("> - ```\n>   #42\n>   ```\nReal #99")
+
+    // Unterminated fence inside a blockquote closes when the blockquote ends.
+    assert patch.needs_github_markdown("> ```\n> code\n\n#42")
+    assert patch.needs_github_markdown("> ```\n> code\n#42")
+    assert patch.needs_github_markdown("> ```\n> code\n\n> #42")
+    assert patch.needs_github_markdown("> > ```\n> > code\n>\n> #42")
+    // Blank line still inside the blockquote does not close the quoted fence.
+    assert !patch.needs_github_markdown("> ```\n> #42\n>\n> #99\n> ```\nPlain text.")
+    // A `> ``` ` line inside a top-level fence does not prematurely close it.
+    assert !patch.needs_github_markdown("```markdown\n> ```\n#42\n```\nPlain text.")
+}
+
+test "needs_github_markdown detects Markdown images outside code" {
+    assert patch.needs_github_markdown("![pic](https://example.org/a.png)")
+    assert patch.needs_github_markdown("![a](./img.png)")
+    assert patch.needs_github_markdown("![](https://example.org/a.png)")
+    assert patch.needs_github_markdown("![alt][logo]\n\n[logo]: https://example.org/a.png")
+    assert patch.needs_github_markdown("\\\\![pic](https://example.org/a.png)")
+    assert !patch.needs_github_markdown("`![pic](https://example.org/a.png)`")
+    assert !patch.needs_github_markdown("\\![pic](https://example.org/a.png)")
+    assert !patch.needs_github_markdown("![unclosed\n\n[link](https://example.org)")
+}
+
+test "needs_github_markdown handles repeated long unmatched backtick runs in linear time" {
+    let ticks64 = "````````````````````````````````````````````````````````````````"
+    let s = ""
+    let extra = ""
+    for n in 0..80 {
+        s.push(ticks64)
+        s.push(extra)
+        s.push(" plain ")
+        extra.push("`")
+        let _ = n
+    }
+    assert !patch.needs_github_markdown(s)
+    s.push("#42")
+    assert patch.needs_github_markdown(s)
+
+    // Matched long backtick span still hides #42, while a trailing unmatched run does not.
+    let matched = "$ticks64 #42 $ticks64 plain"
+    assert !patch.needs_github_markdown(matched)
+    let unmatched_after = "$ticks64 #42 $ticks64 $ticks64 #99"
+    assert patch.needs_github_markdown(unmatched_after)
+}
+
+test "needs_github_markdown detects GitHub-specific references and syntax" {
+    for special in [
+        "Fixes #42",
+        "#1 at start",
+        "See (#42) and [#7]",
+        "_#42_",
+        "*#42*",
+        "|#42|",
+        "|col|#42|",
+        "Cross-repo owner/repo#42",
+        "_owner/repo#42_",
+        "|owner/repo#42|",
+        "Ref GH-12",
+        "Ref gh-99",
+        "_GH-12_",
+        "Ping @alice",
+        "(@bob) and **@mona**",
+        "_@alice_",
+        "*@alice*",
+        "|@alice|",
+        "Team @org/team",
+        "Ship it :rocket:",
+        "Looks good :+1:",
+        ":rocket::tada:",
+        ":rocket::+1:",
+        "Status :rocket:: ready",
+        "|:rocket::tada:|",
+        "Advisory GHSA-xxxx-xxxx-xxxx",
+        "_GHSA-xxxx-xxxx-xxxx_",
+        "Commit a1b2c3d fixes it",
+        "_a1b2c3d_",
+        "|a1b2c3d|",
+        "Range a1b2c3d...e4f5a6b",
+        "Range 1234567...8901234",
+        "See https://github.com/a/b/issues/1",
+        "See http://github.com/a/b/commit/a1b2c3d",
+        "Tracked in JIRA-123",
+        "_JIRA-123_",
+        "See (LIN-42)",
+        "<details><summary>More</summary>hi</details>",
+        "Press <kbd>Ctrl</kbd>",
+        "H<sub>2</sub>O and x<sup>2</sup>",
+        "<img src=\"shot.png\" width=\"200\">",
+        "<video src=\"demo.mp4\"></video>",
+    ] {
+        assert patch.needs_github_markdown(special)
+    }
+}

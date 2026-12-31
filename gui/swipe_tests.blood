@@ -1,0 +1,251 @@
+namespace patch_gui.swipe_tests
+
+const NOW: i64 = 1_800_000_000
+const MS: u64 = 1_000_000
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+/// Sends `n` scrolls of `dx`, 16 ms apart from `from`, and gives the pages they turned.
+fn run(mut s: patch_gui.Swipe, dx: f32, n: u64, from: u64) -> Vec<patch_gui.Do> {
+    let out: Vec<patch_gui.Do> = []
+    for i in 0..n { if s.step(dx, from + i * 16 * MS) is .Some(d) { out.push(d) } }
+    out
+}
+
+test "is_swipe takes trackpad scrolls that go clearly sideways" {
+    assert patch_gui.is_swipe(-10.0, 1.0, true)
+    assert patch_gui.is_swipe(10.0, -3.0, true)
+    assert !patch_gui.is_swipe(10.0, 4.0, true)
+    assert !patch_gui.is_swipe(0.0, 10.0, true)
+    // A mouse's sideways wheel scrolls; it doesn't turn pages.
+    assert !patch_gui.is_swipe(-40.0, 0.0, false)
+}
+
+test "a swipe to the right goes back once it has gone far enough" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -20.0, 9, 0).is_empty()
+    assert s.step(-20.0, 9 * 16 * MS) is .Some(.Back)
+}
+
+test "a swipe to the left goes forward" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, 25.0, 8, 0) == [patch_gui.Do.Forward]
+}
+
+test "a short nudge sideways turns nothing" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -15.0, 6, 0).is_empty()
+}
+
+test "one swipe turns one page however far it goes, momentum and all" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -50.0, 30, 0) == [patch_gui.Do.Back]
+    // After a pause, the next swipe turns another.
+    assert run(mut s, -50.0, 5, 30 * 16 * MS + patch_gui.SWIPE_PAUSE_NS + 1) == [patch_gui.Do.Back]
+}
+
+test "forward right after back turns a page, with no pause between them" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -50.0, 20, 0) == [patch_gui.Do.Back]
+    assert run(mut s, 50.0, 5, 20 * 16 * MS) == [patch_gui.Do.Forward]
+}
+
+test "a pause forgets a swipe that didn't go far enough" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -30.0, 5, 0).is_empty()
+    assert run(mut s, -30.0, 5, 5 * 16 * MS + patch_gui.SWIPE_PAUSE_NS).is_empty()
+}
+
+test "swiping goes back and forward through the pages visited" {
+    let code = patch.Page.Code { repo: repo(), rev: "", path: "" }
+    let home = patch.Page.Home { search: "" }
+    let a = patch_gui.App.new_at(code, true, NOW, 1_000)
+    a.act(.Go { page: home })
+    for i in 0..5 { a.act(.Swipe { dx: -50.0, at: i * 16 * MS }) }
+    assert a.page == code
+    for i in 5..10 { a.act(.Swipe { dx: 50.0, at: i * 16 * MS }) }
+    assert a.page == patch.Page.Home { search: "" }
+}
+
+/// Sends scrolls 16 ms apart, and gives the pages they turned.
+fn each(mut s: patch_gui.Swipe, moves: Vec<f32>) -> Vec<patch_gui.Do> {
+    let out: Vec<patch_gui.Do> = []
+    for i in 0..moves.len() { if s.step(moves[i], i * 16 * MS) is .Some(d) { out.push(d) } }
+    out
+}
+
+test "a swipe that trembles still turns one page" {
+    for blip in [0.125f32, 10.0, 31.0] {
+        let s = patch_gui.Swipe {}
+        assert each(mut s, [-110.0, -100.0, blip, -110.0, -100.0]) == [patch_gui.Do.Back]
+        let s = patch_gui.Swipe {}
+        assert each(mut s, [110.0, 100.0, -blip, 110.0, 100.0]) == [patch_gui.Do.Forward]
+    }
+    // Trembles don't add up to a way back while the swipe goes on.
+    let s = patch_gui.Swipe {}
+    assert each(mut s, [-210.0, 20.0, -5.0, 20.0, -5.0, 20.0, -5.0, -210.0]) == [patch_gui.Do.Back]
+}
+
+test "a slow swipe back the other way counts from where it turned" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -50.0, 10, 0) == [patch_gui.Do.Back]
+    assert run(mut s, 10.0, 19, 10 * 16 * MS).is_empty()
+    assert run(mut s, 10.0, 1, 29 * 16 * MS) == [patch_gui.Do.Forward]
+}
+
+test "a pause of just SWIPE_PAUSE_NS ends a swipe, and a shorter one doesn't" {
+    let s = patch_gui.Swipe {}
+    assert s.step(-150.0, 0) is .None
+    assert s.step(-150.0, patch_gui.SWIPE_PAUSE_NS) is .None
+    assert s.step(-150.0, patch_gui.SWIPE_PAUSE_NS * 2 - 1) is .Some(.Back)
+}
+
+test "a scroll that isn't a number is no swipe, and changes none" {
+    let inf = std.f32.INFINITY
+    let nan = inf - inf
+    let s = patch_gui.Swipe {}
+    assert s.step(-150.0, 0) is .None
+    for bad in [nan, inf, -inf] {
+        assert !patch_gui.is_swipe(bad, 0.0, true) && !patch_gui.is_swipe(-50.0, bad, true)
+        assert !patch_gui.is_crossing(bad, 50.0, true) && !patch_gui.is_crossing(0.0, bad, true)
+        assert s.step(bad, 16 * MS) is .None
+        assert s.sum == -150.0 && s.at == 0 && !s.done
+    }
+    assert s.step(-50.0, 16 * MS) is .Some(.Back)
+}
+
+fn code() -> patch.Page { .Code { repo: repo(), rev: "", path: "" } }
+fn thread(number: u64) -> patch.Page { .Thread { repo: repo(), number, tab: .Talk } }
+fn form(name: str) -> patch.Page { .NewIssue { repo: patch.RepoId { owner: "a", name: name.clone() } } }
+
+/// Swipes far enough for one page, long after the last time.
+fn swipe(mut a: patch_gui.App, dx: f32) {
+    let from = a.swipe.at + 1_000 * MS
+    for i in 0..10 { a.act(.Swipe { dx, at: from + i * 16 * MS }) }
+}
+
+test "a swipe doesn't lose a reply, but the buttons still go there" {
+    let a = patch_gui.App.new_at(thread(1), true, NOW, 1_000)
+    a.act(.Go { page: thread(2) })
+    a.write(.Reply, .Insert { text: "half a thought" })
+    swipe(mut a, -50.0)
+    assert a.page == thread(2) && a.compose.text.body.text == "half a thought"
+    // It is kept on pages that aren't threads, so a swipe goes there and back, and no further.
+    a.act(.Go { page: code() })
+    swipe(mut a, -50.0)
+    assert a.page == thread(2) && a.compose.text.body.text == "half a thought"
+    swipe(mut a, 50.0)
+    assert a.page == code()
+    a.act(.Back)
+    a.act(.Back)
+    assert a.page == thread(1) && a.compose.text.body.text.is_empty()
+    // Forward neither.
+    a.write(.Reply, .Insert { text: "another" })
+    swipe(mut a, 50.0)
+    assert a.page == thread(1) && a.compose.text.body.text == "another"
+}
+
+test "a swipe doesn't lose a comment that is being edited" {
+    let a = patch_gui.App.new_at(thread(1), true, NOW, 1_000)
+    a.act(.Go { page: thread(2) })
+    a.edit = patch_gui.Edit { id: "IC_1", was: "first" }
+    a.write(.Edit, .Insert { text: "changed" })
+    swipe(mut a, -50.0)
+    assert a.page == thread(2) && a.edit.id == "IC_1" && a.edit.text.body.text == "changed"
+    a.act(.CancelEdit)
+    swipe(mut a, -50.0)
+    assert a.page == thread(1)
+}
+
+test "a swipe doesn't lose a new issue to another repository's form" {
+    for part in 0..3 {
+        let a = patch_gui.App.new_at(form("x"), true, NOW, 1_000)
+        a.act(.Go { page: form("y") })
+        if part == 0 { a.act(.Type { field: .Title, text: "Broken" }) }
+        if part == 1 { a.write(.NewIssue, .Insert { text: "It broke" }) }
+        if part == 2 { a.act(.Label { name: "bug" }) }
+        swipe(mut a, -50.0)
+        assert a.page == form("y")
+        assert a.draft.title == (if part == 0 { "Broken" } else { "" }) && a.draft.text.body.text == (if part == 1 { "It broke" } else { "" }) && a.draft.labels.len() == (if part == 2 { 1 } else { 0 })
+    }
+    // With nothing written there is nothing to lose.
+    let a = patch_gui.App.new_at(form("x"), true, NOW, 1_000)
+    a.act(.Go { page: form("y") })
+    swipe(mut a, -50.0)
+    assert a.page == form("x")
+}
+
+/// The form of a new issue in a window too low for it, with pages to go back and forward to.
+fn low() -> patch_gui.new_issue_tests.Desk {
+    let d = patch_gui.new_issue_tests.open_on(code(), 1280.0, .Mine)
+    d.w = ui.Scene.open<patch_gui.Do>(4096, 1280.0, 400.0)
+    d.w.prefer(.Instant)
+    d.a.h = 400.0
+    d.a.act(.Go { page: patch_gui.new_issue_tests.form() })
+    d.a.forward.push(code())
+    d.load()
+    d
+}
+
+/// Scrolls beside the form as a trackpad does.
+fn wheel(mut d: patch_gui.new_issue_tests.Desk, dx: f32, dy: f32) { d.put(.Wheel { x: 10.0, y: 300.0, dx, dy, precise: true }, .Left) }
+fn down(d: patch_gui.new_issue_tests.Desk) -> f32 { d.w.eph.scroll_of(ui.key("root").child("page${d.a.visit}")) }
+
+test "scrolling up or down ends a swipe, and scrolls all the way" {
+    let d = low()
+    let visit = d.a.visit
+    wheel(mut d, -102.0, 0.0)
+    assert d.a.swipe.sum == -102.0
+    for i in 1..4 { wheel(mut d, 0.0, 30.0); assert down(d) == i.to_f32() * 30.0 }
+    wheel(mut d, -102.0, 0.0)
+    assert d.a.visit == visit && d.a.swipe.sum == -102.0
+    // Also where the page can't scroll any further.
+    wheel(mut d, 0.0, -90.0)
+    assert down(d) == 0.0
+    wheel(mut d, -102.0, 0.0)
+    wheel(mut d, 0.0, -30.0)
+    assert down(d) == 0.0
+    wheel(mut d, -102.0, 0.0)
+    assert d.a.visit == visit
+    // With nothing in between, the same two scrolls turn the page.
+    wheel(mut d, -102.0, 0.0)
+    assert d.a.page == code()
+}
+
+test "what happens as the fingers lift doesn't end a swipe" {
+    let d = low()
+    wheel(mut d, -102.0, 0.0)
+    wheel(mut d, 0.0, 0.0)
+    wheel(mut d, -1.0, 0.5)
+    wheel(mut d, -102.0, 0.0)
+    assert d.a.page == code()
+}
+
+test "scrolling down after a page turned doesn't let the same swipe turn another" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -50.0, 5, 0) == [patch_gui.Do.Back]
+    s.cross()
+    assert run(mut s, -50.0, 5, 5 * 16 * MS).is_empty()
+}
+
+test "a swipe that can't turn a page is left to the page" {
+    // These also go down a little, which only shows when the window doesn't keep them.
+    let d = low()
+    wheel(mut d, -90.0, 20.0)
+    wheel(mut d, 90.0, 20.0)
+    assert down(d) == 0.0 && d.a.swipe.at != 0
+    d.a.back.clear()
+    wheel(mut d, -90.0, 20.0)
+    assert down(d) == 20.0
+    d.a.forward.clear()
+    wheel(mut d, 90.0, 20.0)
+    assert down(d) == 40.0
+    // Nor one that would lose what is written.
+    d.a.act(.Type { field: .Title, text: "Broken" })
+    d.a.back.push(form("other"))
+    wheel(mut d, -90.0, 20.0)
+    assert down(d) == 60.0
+    d.a.act(.Type { field: .Title, text: "" })
+    wheel(mut d, -90.0, 20.0)
+    assert down(d) == 60.0
+}

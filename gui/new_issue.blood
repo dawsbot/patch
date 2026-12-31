@@ -17,20 +17,23 @@ pub struct Draft {
     pub create_id: u64 = 0
 }
 
-/// Text being written, and how GitHub shows it.
+/// Text being written, and how it will look.
 pub struct Writing {
     /// Which editor this is of all there have been, from `App.new_writing`. 0 when nobody writes in it.
     pub seq: u64 = 0
     pub body: Pad = Pad {}
     pub preview: bool = false
     pub drawn: Drawn = Drawn.None
-    /// The text that `drawn` is of, and the errand that draws it.
+    /// The text that `drawn` is of.
     pub drawn_of: str = ""
+    /// Whether `drawn` is as good as GitHub's: either it is GitHub's, or nothing in the text needs GitHub.
+    pub drawn_refined: bool = false
+    /// The errand that has GitHub draw `drawn_of`. 0 when none is on its way.
     pub draw_id: u64 = 0
 }
 
-/// Something written, as GitHub draws it.
-pub enum Drawn { None, Loading, Ready { doc: patch.Doc }, Failed { why: str } }
+/// Something written, as it will look.
+pub enum Drawn { None, Ready { doc: patch.Doc } }
 
 /// Something to have GitHub do. Its answer isn't kept for other pages, as a `patch.Query`'s is.
 /// `gen` is the account that asked: `Store.account_gen`.

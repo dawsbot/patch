@@ -85,6 +85,12 @@ test "lists nest, and tasks keep their ticks" {
     assert read("<ul class=\"contains-task-list\"><li class=\"task-list-item\"><input type=\"checkbox\" checked=\"\"> done</li><li class=\"task-list-item\"><input type=\"checkbox\"> todo</li></ul>") == "ul[x:p(done);o:p(todo);]"
 }
 
+test "list items with leading multibyte UTF-8 characters do not trap" {
+    assert read("<ul><li><em>💡</em></li></ul>") == "ul[p(💡);]"
+    assert read("<ul><li><em>😊</em></li><li><p><em>🎉</em></p></li><li><b>🚀</b></li><li><in💡>hi</in💡></li></ul>") == "ul[p(😊);p(🎉);p(*🚀);p(hi);]"
+    assert read("<ul><li><input type=\"checkbox\" checked> 💡</li><li><input type=\"checkbox\"> 😊</li></ul>") == "ul[x:p(💡);o:p(😊);]"
+}
+
 test "quotes, alerts, tables and folds" {
     assert read("<blockquote><p>q</p></blockquote><hr>") == "quote(p(q)) rule"
     assert read("<div class=\"markdown-alert markdown-alert-tip\"><p class=\"markdown-alert-title\"><svg></svg>Tip</p><p>do</p></div>") == "AlertKind.Tip(p(do))"
