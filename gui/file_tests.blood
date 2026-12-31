@@ -1,0 +1,55 @@
+/// The notice in place of a binary file's lines, and its link.
+namespace patch_gui.file_tests
+
+const LINK: str = "page/beside/main/file/bin/say/gh"
+const WORDS: str = "Open it on github.com"
+
+/// How wide each letter is where nothing measures: what is drawn then agrees with what was measured.
+const MEASURED: f32 = 7.8
+
+/// A binary file's page in a window `w` wide.
+fn opened(rev: str, path: str, w: f32) -> patch_gui.menu_tests.Desk {
+    let repo = patch_gui.menu_tests.repo()
+    let d = patch_gui.menu_tests.open_at(.File { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, w, 900.0)
+    let q = patch.Query.Blob { repo, rev: rev.clone(), path: path.clone() }
+    d.a.land(patch.Landed { key: q.key(), result: .Ok(.Blob { blob: patch.Blob { size: 2048, lines: [], is_binary: true } }) })
+    d.w.invalidate()
+    let _ = d.w.step_with(d.a, mut d.sh, ui.OutlineText { advance: MEASURED }, patch_gui.menu_tests.draw)
+    d
+}
+
+test "a binary file's link to GitHub is whole in every window" {
+    for i in 0..89 {
+        let w = 400.0 + i.to_f32() * 10.0
+        let d = opened("", "a.bin", w)
+        let r = d.box(LINK)
+        let file = d.box("page/beside/main/file")
+        assert r.w >= WORDS.len().to_f32() * MEASURED - 0.05 && r.h == patch_gui.line_box(patch_gui.regular(14.0))
+        assert r.x >= file.x && r.x + r.w <= file.x + file.w
+    }
+}
+
+test "a binary file's notice is one line where it fits, and two where it doesn't" {
+    for (w, is_one_line) in [(1280.0f32, true), (900.0, true), (512.0, false), (400.0, false)] {
+        let d = opened("", "a.bin", w)
+        let (bin, say, gh) = (d.box("page/beside/main/file/bin"), d.box("page/beside/main/file/bin/say"), d.box(LINK))
+        // On one line the link is as high as the notice, and has words on both sides.
+        assert (gh.y == say.y) == is_one_line && (gh.x + gh.w < say.x + say.w) == is_one_line
+        assert std.f32.abs(say.x + say.w / 2.0 - bin.x - bin.w / 2.0) < 1.0
+    }
+}
+
+test "a binary file's link opens it on GitHub at the revision that is shown" {
+    let cases: Vec<(str, str, str)> = [
+        ("", "a.bin", "https://github.com/a/b/blob/HEAD/a.bin"),
+        ("feature/new icon", "assets/my logo.png", "https://github.com/a/b/blob/feature/new%20icon/assets/my%20logo.png"),
+    ]
+    for (rev, path, url) in cases {
+        for w in [1280.0f32, 400.0] {
+            let d = opened(rev, path, w)
+            d.a.chores.clear()
+            d.click(LINK)
+            assert d.a.chores.len() == 1 && d.a.chores[0] is .Browse { url: to } && to == url
+        }
+    }
+}

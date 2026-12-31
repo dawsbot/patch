@@ -49,13 +49,7 @@ pub fn file(a: App, l: Look, repo: patch.RepoId, rev: str, path: str, mut v: ui.
             rule(mut v, "r", l.border)
             if as_doc && !a.laid.contains("page") { waiting(a, l, mut v, .Page { repo: repo.clone(), rev: rev.clone(), path: path.clone() }, 12) }
             else if as_doc { v.col("doc", ui.Box { pad: ui.Insets.all(32.0) }) { mut v => paper(a, l, mut v, "page") } }
-            else if blob.is_binary { v.col("bin", ui.Box { align: .Center, pad: ui.Insets.all(48.0) }) { mut v =>
-                v.row("say", ui.Box { w: .Hug, align: .Center }) { mut v =>
-                    say(mut v, "This file is binary. ", regular(14.0), l.muted)
-                    link(mut v, "gh", "Open it on github.com", regular(14.0), l.accent, l.accent, .Hug, .Web { url: "https://github.com/${repo.slug()}/blob/${if rev.is_empty() { "HEAD" } else { patch.encoded(rev) }}/${patch.encoded(path)}" })
-                    say(mut v, " to see or download it.", regular(14.0), l.muted)
-                }
-            } }
+            else if blob.is_binary { binary_note(a, l, patch.Page.File { repo: repo.clone(), rev: rev.clone(), path: path.clone() }.url(), mut v) }
             else { code_lines(a, l, blob.lines, mut v) }
         }
     }
@@ -76,6 +70,22 @@ pub fn near(a: App, top: f32, total: u64) -> (u64, u64) {
     let first: u64 = if from > 0.0 { from.to_u64() } else { 0 }
     let last: u64 = if to > 0.0 { to.to_u64() } else { 0 }
     (if first > total { total } else { first }, if last > total { total } else { last })
+}
+
+/// Stands in for a binary file's lines, with a link to it at `url`: a sentence on one line, or its
+/// two parts in the middle, one below the other, where that would be cut.
+priv fn binary_note(a: App, l: Look, url: str, mut v: ui.View<Do>) needs { Pictures, Targets } {
+    let font = regular(14.0)
+    let (what, open, why) = ("This file is binary.", "Open it on github.com", "to see or download it.")
+    // The padding, the frame's border, and a little for rounding.
+    let is_one_line = wide(mut v, "$what $open $why", font) + 48.0 * 2.0 + 8.0 <= a.file_w()
+    v.col("bin", ui.Box { align: .Center, pad: ui.Insets.all(if is_one_line { 48.0 } else { 24.0 }) }) { mut v =>
+        let g = if is_one_line { v.open_row("say", ui.Box { w: .Hug, align: .Center }) } else { v.open_col("say", ui.Box { w: .Hug, gap: 4.0, align: .Center }) }
+        defer v.end(move g)
+        say(mut v, if is_one_line { "$what " } else { what }, font, l.muted)
+        link(mut v, "gh", open, font, l.accent, l.accent, .Hug, .Web { url: url.clone() })
+        if is_one_line { say(mut v, " $why", font, l.muted) }
+    }
 }
 
 priv fn code_lines(a: App, l: Look, lines: Vec<patch.CodeLine>, mut v: ui.View<Do>) needs { Pictures, Targets } {
