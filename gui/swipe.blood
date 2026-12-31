@@ -10,38 +10,104 @@ namespace patch_gui
 pub const SWIPE_DISTANCE: f32 = 200.0
 /// A pause this long between scroll events, in nanoseconds, ends a swipe.
 pub const SWIPE_PAUSE_NS: u64 = 100_000_000
+/// How far the fingers go back the other way, in points, before that is a swipe of its own once the
+/// page has turned. Less is only fingers that lift or tremble.
+pub const SWIPE_REVERSE: f32 = 32.0
+/// A scroll that goes down by less than this, in points, is too little to say that a swipe is over.
+pub const SWIPE_SLIP: f32 = 1.0
 
 /// A sideways swipe in progress: how far it has gone (below zero to the right), when it last
-/// moved, and whether it has turned its page.
+/// moved, whether it has turned its page, and how far it has come back since.
 @derive(Copy)
-pub struct Swipe { pub sum: f32 = 0.0, pub at: u64 = 0, pub done: bool = false }
+pub struct Swipe { pub sum: f32 = 0.0, pub at: u64 = 0, pub done: bool = false, pub against: f32 = 0.0 }
 
 /// Whether a scroll event is part of a sideways swipe: from a trackpad, and clearly across rather
 /// than down, so that scrolling a page that drifts sideways never turns it.
 pub fn is_swipe(dx: f32, dy: f32, precise: bool) -> bool {
-    precise && std.f32.abs(dx) > std.f32.abs(dy) * 3.0
+    precise && std.f32.is_finite(dx) && std.f32.is_finite(dy) && std.f32.abs(dx) > std.f32.abs(dy) * 3.0
+}
+
+/// Whether a scroll event moves the page up or down, which ends a swipe. The empty event between the
+/// fingers and their momentum doesn't.
+pub fn is_crossing(dx: f32, dy: f32, precise: bool) -> bool {
+    std.f32.is_finite(dx) && std.f32.is_finite(dy) && std.f32.abs(dy) >= SWIPE_SLIP && !is_swipe(dx, dy, precise)
 }
 
 /// Adds a sideways scroll of `dx` at time `at` to the swipe, and says which way to go when it
 /// has gone far enough. Fingers to the right (`dx` below zero) go back, as in Safari.
 pub fn Swipe.step(mut s: Swipe, dx: f32, at: u64) -> Option<Do> {
-    // After a pause, or back the other way, it is a new swipe: one back and then one forward
-    // right after it each turn a page.
-    let turned = s.sum < 0.0 && dx > 0.0 || s.sum > 0.0 && dx < 0.0
-    if at < s.at || at - s.at > SWIPE_PAUSE_NS || turned { s.sum = 0.0; s.done = false }
+    if !std.f32.is_finite(dx) { return .None }
+    if at < s.at || at - s.at >= SWIPE_PAUSE_NS { s = Swipe {} }
     s.at = at
-    if s.done { return .None }
-    s.sum += dx
+    let turned = s.sum < 0.0 && dx > 0.0 || s.sum > 0.0 && dx < 0.0
+    let by = dx
+    if s.done {
+        // One back and then one forward right after it each turn a page, but a swipe that only
+        // trembles has turned its own already.
+        s.against = if turned { s.against + dx } else { 0.0 }
+        if std.f32.abs(s.against) < SWIPE_REVERSE { return .None }
+        by = s.against
+    }
+    if turned { s = Swipe { at } }
+    s.sum += by
     if s.sum <= -SWIPE_DISTANCE { s.done = true; return .Some(.Back) }
     if s.sum >= SWIPE_DISTANCE { s.done = true; return .Some(.Forward) }
     .None
 }
 
-/// Makes the last thing drawn listen for sideways swipes. Up and down still scroll the page.
-pub fn on_swipe(mut v: ui.View<Do>) {
+/// Forgets how far a swipe has gone. One that has turned its page still doesn't turn another.
+pub fn Swipe.cross(mut s: Swipe) {
+    s.against = 0.0
+    if !s.done { s.sum = 0.0 }
+}
+
+/// Whether a swipe towards `dx` has a page to turn to, and nothing that is being written would be
+/// lost there. The buttons and the keys go there all the same: nobody presses those by accident.
+pub fn App.can_swipe(a: App, dx: f32) -> bool {
+    let pages = if dx < 0.0 { a.back } else { a.forward }
+    pages.len() > 0 && !a.would_lose(pages[pages.len() - 1])
+}
+
+/// Whether arriving at a page starts over what is being written, as `start_draft` and `start_thread` do.
+priv fn App.would_lose(a: App, to: patch.Page) -> bool {
+    match to {
+        .NewIssue { repo } => {
+            let d = a.draft
+            let is_kept = d.repo is .Some(r) && r == repo
+            !is_kept && (!d.title.is_empty() || d.text.is_written() || d.labels.len() > 0 || d.assignees.len() > 0)
+        }
+        .Thread { repo, number, .. } => {
+            let c = a.compose
+            let is_kept = c.repo is .Some(r) && r == repo && c.number == number
+            !is_kept && (c.text.is_written() || !a.edit.id.is_empty())
+        }
+        _ => false
+    }
+}
+
+priv fn Writing.is_written(w: Writing) -> bool { !w.body.text.is_empty() || !w.body.composing.is_empty() }
+
+/// Takes a sideways scroll, and turns the page when it completes a swipe.
+pub fn App.swipe_by(mut a: App, dx: f32, at: u64) {
+    if a.crossed.get() { a.crossed.set(false); a.swipe.cross() }
+    if !a.can_swipe(dx) { return }
+    if a.swipe.step(dx, at) is .Some(turn) { a.act(turn) }
+}
+
+/// Makes the last thing drawn listen for sideways swipes. Everything else still scrolls the page: an
+/// event that is passed on can't send anything, so one that ends a swipe is noted in `crossed`.
+pub fn on_swipe(a: App, mut v: ui.View<Do>) {
     v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
         match e.kind {
-            .Wheel { dx, dy, precise } => if is_swipe(dx, dy, precise) { .Send(.Swipe { dx, at: e.time_ns }) } else { .Pass }
+            .Wheel { dx, dy, precise } => {
+                if is_swipe(dx, dy, precise) {
+                    if a.can_swipe(dx) { return .Send(.Swipe { dx, at: e.time_ns }) }
+                    a.crossed.set(true)
+                    return .Pass
+                }
+                if is_crossing(dx, dy, precise) { a.crossed.set(true) }
+                .Pass
+            }
             _ => .Pass
         }
     }
