@@ -1,0 +1,68 @@
+namespace patch_gui.swipe_tests
+
+const NOW: i64 = 1_800_000_000
+const MS: u64 = 1_000_000
+
+fn repo() -> patch.RepoId { patch.RepoId { owner: "a", name: "b" } }
+
+/// Sends `n` scrolls of `dx`, 16 ms apart from `from`, and gives the pages they turned.
+fn run(mut s: patch_gui.Swipe, dx: f32, n: u64, from: u64) -> Vec<patch_gui.Do> {
+    let out: Vec<patch_gui.Do> = []
+    for i in 0..n { if s.step(dx, from + i * 16 * MS) is .Some(d) { out.push(d) } }
+    out
+}
+
+test "is_swipe takes trackpad scrolls that go clearly sideways" {
+    assert patch_gui.is_swipe(-10.0, 1.0, true)
+    assert patch_gui.is_swipe(10.0, -3.0, true)
+    assert !patch_gui.is_swipe(10.0, 4.0, true)
+    assert !patch_gui.is_swipe(0.0, 10.0, true)
+    // A mouse's sideways wheel scrolls; it doesn't turn pages.
+    assert !patch_gui.is_swipe(-40.0, 0.0, false)
+}
+
+test "a swipe to the right goes back once it has gone far enough" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -20.0, 9, 0).is_empty()
+    assert s.step(-20.0, 9 * 16 * MS) is .Some(.Back)
+}
+
+test "a swipe to the left goes forward" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, 25.0, 8, 0) == [patch_gui.Do.Forward]
+}
+
+test "a short nudge sideways turns nothing" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -15.0, 6, 0).is_empty()
+}
+
+test "one swipe turns one page however far it goes, momentum and all" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -50.0, 30, 0) == [patch_gui.Do.Back]
+    // After a pause, the next swipe turns another.
+    assert run(mut s, -50.0, 5, 30 * 16 * MS + patch_gui.SWIPE_PAUSE_NS + 1) == [patch_gui.Do.Back]
+}
+
+test "forward right after back turns a page, with no pause between them" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -50.0, 20, 0) == [patch_gui.Do.Back]
+    assert run(mut s, 50.0, 5, 20 * 16 * MS) == [patch_gui.Do.Forward]
+}
+
+test "a pause forgets a swipe that didn't go far enough" {
+    let s = patch_gui.Swipe {}
+    assert run(mut s, -30.0, 5, 0).is_empty()
+    assert run(mut s, -30.0, 5, 5 * 16 * MS + patch_gui.SWIPE_PAUSE_NS).is_empty()
+}
+
+test "swiping goes back and forward through the pages visited" {
+    let code = patch.Page.Code { repo: repo(), rev: "", path: "" }
+    let home = patch.Page.Home { search: "" }
+    let a = patch_gui.App.new_at(code, true, NOW, 1_000)
+    a.act(.Go { page: home })
+    for i in 0..5 { a.act(.Swipe { dx: -50.0, at: i * 16 * MS }) }
+    assert a.page == code
+    for i in 5..10 { a.act(.Swipe { dx: 50.0, at: i * 16 * MS }) }
+    assert a.page == patch.Page.Home { search: "" }
+}

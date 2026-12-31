@@ -7,6 +7,8 @@ pub enum Do {
     Go { page: patch.Page }
     Back
     Forward
+    /// Two fingers moved sideways on a trackpad, `dx` points at `at` nanoseconds.
+    Swipe { dx: f32, at: u64 }
     /// Follow a link in a document on this page.
     Follow { href: str }
     /// Open an address in the browser.
@@ -113,6 +115,7 @@ pub struct App {
     pub page: patch.Page
     pub back: Vec<patch.Page>
     pub forward: Vec<patch.Page>
+    pub swipe: Swipe
     pub theme_mode: ThemeMode
     /// Whether the system is dark, as far as is known.
     pub system_dark: bool
@@ -222,7 +225,7 @@ pub fn App.new_at(page: patch.Page, system_dark: bool, now: i64, now_ms: u64) ->
 /// The app at a page, seeded with unexpired persistent disk cache entries before the initial `ask`.
 pub fn App.new_with_disk(page: patch.Page, system_dark: bool, now: i64, now_ms: u64, disk_entries: Vec<(str, u64)>, wall_now_ms: u64) -> App {
     let a = App {
-        store: patch.Store.new(), page: page.clone(), back: [], forward: [], theme_mode: .Auto, system_dark, dark: system_dark,
+        store: patch.Store.new(), page: page.clone(), back: [], forward: [], swipe: Swipe {}, theme_mode: .Auto, system_dark, dark: system_dark,
         scale: Scale.default(), prefetch_mode: .Viewport, prefetcher: Prefetcher.new(),
         now, now_ms, visit_epoch: 1, window_focused: false, has_focused: false, last_focus_refetch_ms: .None, menu: .None, tags: false,
         go_words: "", ref_words: "", file_words: "", search_words: words_of(page), open: Set.new(), split: false, raw: false, w: 1280.0, h: 860.0,
@@ -419,6 +422,7 @@ pub fn App.act(mut a: App, move act: Do) {
             a.back.push(std.mem.replace(mut a.page, move last))
             a.arrive()
         }
+        .Swipe { dx, at } => if a.swipe.step(dx, at) is .Some(turn) { a.act(turn) }
         .Follow { href } => {
             if patch.is_section(href) {
                 if a.section(href) is .Some(y) { a.chores.push(.Top { offset: y }) }

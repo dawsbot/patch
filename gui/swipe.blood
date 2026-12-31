@@ -1,0 +1,48 @@
+/// Two fingers sideways on a trackpad go back and forward, as in Safari.
+///
+/// The toolkit tells a handler how far a scroll went but not when the fingers touch or lift, so a
+/// swipe is the run of sideways scrolls with no pause between them: the fingers' own movement and
+/// the momentum after it. Like Safari, a long slow swipe and a short quick one both turn the page,
+/// since a quick one carries on as momentum, and each swipe turns one page at most.
+namespace patch_gui
+
+/// How far a swipe goes sideways, momentum included, before the page turns, in points.
+pub const SWIPE_DISTANCE: f32 = 200.0
+/// A pause this long between scroll events, in nanoseconds, ends a swipe.
+pub const SWIPE_PAUSE_NS: u64 = 100_000_000
+
+/// A sideways swipe in progress: how far it has gone (below zero to the right), when it last
+/// moved, and whether it has turned its page.
+@derive(Copy)
+pub struct Swipe { pub sum: f32 = 0.0, pub at: u64 = 0, pub done: bool = false }
+
+/// Whether a scroll event is part of a sideways swipe: from a trackpad, and clearly across rather
+/// than down, so that scrolling a page that drifts sideways never turns it.
+pub fn is_swipe(dx: f32, dy: f32, precise: bool) -> bool {
+    precise && std.f32.abs(dx) > std.f32.abs(dy) * 3.0
+}
+
+/// Adds a sideways scroll of `dx` at time `at` to the swipe, and says which way to go when it
+/// has gone far enough. Fingers to the right (`dx` below zero) go back, as in Safari.
+pub fn Swipe.step(mut s: Swipe, dx: f32, at: u64) -> Option<Do> {
+    // After a pause, or back the other way, it is a new swipe: one back and then one forward
+    // right after it each turn a page.
+    let turned = s.sum < 0.0 && dx > 0.0 || s.sum > 0.0 && dx < 0.0
+    if at < s.at || at - s.at > SWIPE_PAUSE_NS || turned { s.sum = 0.0; s.done = false }
+    s.at = at
+    if s.done { return .None }
+    s.sum += dx
+    if s.sum <= -SWIPE_DISTANCE { s.done = true; return .Some(.Back) }
+    if s.sum >= SWIPE_DISTANCE { s.done = true; return .Some(.Forward) }
+    .None
+}
+
+/// Makes the last thing drawn listen for sideways swipes. Up and down still scroll the page.
+pub fn on_swipe(mut v: ui.View<Do>) {
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        match e.kind {
+            .Wheel { dx, dy, precise } => if is_swipe(dx, dy, precise) { .Send(.Swipe { dx, at: e.time_ns }) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
